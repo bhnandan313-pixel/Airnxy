@@ -1,3 +1,4 @@
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use keyring::Entry;
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
@@ -477,6 +478,7 @@ impl GitHubCopilotAuth {
         if payload.get("model").is_none() {
             payload["model"] = Value::String(self.selected_model()?);
         }
+        let is_vision_request = sanitize_vision_payload(&mut payload)?;
 
         for attempt in 0..2 {
             let session = self.get_valid_session(attempt == 1).await?;
@@ -485,8 +487,12 @@ impl GitHubCopilotAuth {
                 session.api_base_url.trim_end_matches('/')
             );
 
-            let resp = self
-                .with_copilot_headers(self.client.post(&url).bearer_auth(&session.token))
+            let mut request =
+                self.with_copilot_headers(self.client.post(&url).bearer_auth(&session.token));
+            if is_vision_request {
+                request = request.header("Copilot-Vision-Request", "true");
+            }
+            let resp = request
                 .json(&payload)
                 .send()
                 .await
@@ -532,6 +538,75 @@ impl GitHubCopilotAuth {
             .header("openai-intent", "conversation-panel")
             .header("x-github-api-version", COPILOT_API_VERSION)
     }
+}
+
+fn sanitize_vision_payload(payload: &mut Value) -> Result<bool, String> {
+    let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Ok(false);
+    };
+
+    let mut has_image = false;
+    for message in messages {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) != Some("image_url") {
+                continue;
+            }
+            has_image = true;
+            let url = part
+                .get_mut("image_url")
+                .and_then(|image| image.get_mut("url"))
+                .and_then(|url| url.as_str().map(str::to_owned))
+                .ok_or_else(|| "Copilot image item is missing its image URL.".to_string())?;
+            let normalized_url = normalize_copilot_image_url(&url)?;
+            part["image_url"]["url"] = Value::String(normalized_url);
+        }
+    }
+
+    Ok(has_image)
+}
+
+fn normalize_copilot_image_url(image_url: &str) -> Result<String, String> {
+    let trimmed = image_url.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Ok(trimmed.to_string());
+    }
+
+    let encoded = if let Some(data_uri) = trimmed.strip_prefix("data:") {
+        let (metadata, encoded) = data_uri.split_once(',').ok_or_else(|| {
+            "Copilot image data URI is malformed: expected a base64 payload.".to_string()
+        })?;
+        if !metadata
+            .split(';')
+            .any(|parameter| parameter.eq_ignore_ascii_case("base64"))
+        {
+            return Err("Copilot image data URI must use base64 encoding.".to_string());
+        }
+        encoded
+    } else {
+        trimmed
+    };
+
+    let clean_base64: String = encoded
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
+    let image_bytes = STANDARD
+        .decode(&clean_base64)
+        .map_err(|error| format!("Invalid Copilot image base64 data: {error}"))?;
+    let mime = if image_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if image_bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else {
+        return Err(
+            "Unsupported Copilot image format; encode screenshots as PNG or JPEG.".to_string(),
+        );
+    };
+
+    Ok(format!("data:{mime};base64,{clean_base64}"))
 }
 
 fn save_keyring_secret(account: &str, value: &str) -> Result<(), String> {
@@ -628,7 +703,12 @@ fn validate_device_verification_uri(raw: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_individual_plan, validate_api_base_url, validate_device_verification_uri};
+    use super::{
+        is_individual_plan, sanitize_vision_payload, validate_api_base_url,
+        validate_device_verification_uri,
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde_json::json;
 
     #[test]
     fn copilot_api_endpoint_must_be_https_and_under_githubcopilot() {
@@ -663,5 +743,52 @@ mod tests {
         assert!(!is_individual_plan(Some("business")));
         assert!(!is_individual_plan(Some("free")));
         assert!(!is_individual_plan(None));
+    }
+
+    #[test]
+    fn vision_payload_normalizes_data_uri_from_image_signature() {
+        let encoded = STANDARD.encode(b"\x89PNG\r\n\x1a\nimage-data");
+        let url = format!("data:image/jpg;base64,{}\n{}", &encoded[..8], &encoded[8..]);
+        let mut payload = json!({
+            "messages": [{
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": url}}]
+            }]
+        });
+
+        assert!(sanitize_vision_payload(&mut payload).unwrap());
+        assert_eq!(
+            payload["messages"][0]["content"][0]["image_url"]["url"],
+            format!("data:image/png;base64,{encoded}")
+        );
+    }
+
+    #[test]
+    fn vision_payload_accepts_raw_base64_but_rejects_unsupported_or_malformed_images() {
+        let jpeg = STANDARD.encode(b"\xff\xd8\xffimage-data");
+        let mut payload = json!({
+            "messages": [{
+                "content": [{"type": "image_url", "image_url": {"url": jpeg}}]
+            }]
+        });
+        assert!(sanitize_vision_payload(&mut payload).unwrap());
+        assert!(payload["messages"][0]["content"][0]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+
+        let mut unsupported = json!({
+            "messages": [{
+                "content": [{"type": "image_url", "image_url": {"url": "data:image/bmp;base64,YWJj"}}]
+            }]
+        });
+        assert!(sanitize_vision_payload(&mut unsupported).is_err());
+
+        let mut malformed = json!({
+            "messages": [{
+                "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64"}}]
+            }]
+        });
+        assert!(sanitize_vision_payload(&mut malformed).is_err());
     }
 }

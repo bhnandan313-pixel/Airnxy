@@ -956,15 +956,21 @@ fn copilot_compatible_messages(messages: &[Value]) -> Result<Vec<Value>, String>
 }
 
 fn copilot_png_data_url(image_url: &str) -> Result<String, String> {
+    let image_url = image_url.trim();
     if image_url.starts_with("data:image/png;base64,") {
         return Ok(image_url.to_string());
     }
 
     let encoded = image_url
         .strip_prefix("data:image/jpeg;base64,")
+        .or_else(|| image_url.strip_prefix("data:image/jpg;base64,"))
         .ok_or_else(|| "Copilot vision only supports local JPEG or PNG screenshots.".to_string())?;
+    let encoded: String = encoded
+        .chars()
+        .filter(|character| !character.is_whitespace())
+        .collect();
     let jpeg_bytes = STANDARD
-        .decode(encoded)
+        .decode(&encoded)
         .map_err(|error| format!("Invalid screenshot image data: {error}"))?;
     jpeg_to_png_data_url(&jpeg_bytes)
 }
