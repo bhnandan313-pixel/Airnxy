@@ -4,6 +4,7 @@ use serde::Serialize;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
+use vision_router::{GroundingResult, VisionRouter};
 
 const OVERLAY_EVENT_NAME: &str = "skydive:overlay";
 
@@ -197,4 +198,63 @@ pub async fn test_smooth_move(
 pub fn emergency_stop(app: AppHandle, state: State<'_, OsEngineState>) {
     state.kill_switch.trigger_abort();
     let _ = app.emit("airnxy://killswitch", KillReason::ManualStop);
+}
+
+#[derive(Clone, Serialize)]
+pub struct VisionCalloutPayload {
+    pub label: String,
+    pub norm_x: f32,
+    pub norm_y: f32,
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub active_app: String,
+}
+
+#[tauri::command]
+pub async fn locate_ui_element(
+    app: AppHandle,
+    state: State<'_, OsEngineState>,
+    query: String,
+    zoom_precision: Option<bool>,
+    draw_overlay: Option<bool>,
+) -> Result<GroundingResult, String> {
+    // 1. Capture live desktop frame strictly in RAM (unlock mutex before awaiting HTTP)
+    let frame = {
+        let mut capturer = state
+            .capturer
+            .lock()
+            .map_err(|_| "Capturer mutex poisoned".to_string())?;
+        capturer.capture_primary()?
+    };
+
+    // 2. Ground target via OpenRouter Vision
+    let router = VisionRouter::from_env()?;
+    let result = router
+        .locate_on_screen(
+            &frame.jpeg_bytes,
+            frame.orig_width,
+            frame.orig_height,
+            &query,
+            zoom_precision.unwrap_or(false),
+        )
+        .await?;
+
+    // 3. Optionally point to the top match directly on the transparent overlay
+    if draw_overlay.unwrap_or(true) {
+        if let Some(hit) = result.elements.first() {
+            let _ = app.emit(
+                "airnxy://vision-callout",
+                VisionCalloutPayload {
+                    label: hit.label.clone(),
+                    norm_x: hit.norm_x,
+                    norm_y: hit.norm_y,
+                    screen_x: hit.screen_x,
+                    screen_y: hit.screen_y,
+                    active_app: result.active_app.clone(),
+                },
+            );
+        }
+    }
+
+    Ok(result)
 }

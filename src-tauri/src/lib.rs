@@ -20,6 +20,8 @@ fn toggle_hud_window(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = dotenvy::dotenv().or_else(|_| dotenvy::from_filename("../.env"));
+
     let kill_switch = KillSwitch::new();
     let ks_for_setup = kill_switch.clone();
 
@@ -90,6 +92,7 @@ pub fn run() {
             commands::capture_screen_meta,
             commands::test_smooth_move,
             commands::emergency_stop,
+            commands::locate_ui_element,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Skydive application");

@@ -7,6 +7,15 @@ export interface OverlayTheme {
   bg_color: string;
 }
 
+export interface VisionCalloutPayload {
+  label: string;
+  norm_x: number;
+  norm_y: number;
+  screen_x: number;
+  screen_y: number;
+  active_app: string;
+}
+
 export type OverlayShape =
   | {
       kind: 'arrow_note';
