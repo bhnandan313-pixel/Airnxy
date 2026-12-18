@@ -1,10 +1,13 @@
 mod commands;
 mod overlay;
 
+use copilot_brain::{ApprovalBroker, ModelCooldowns};
 use os_engine::{KillSwitch, ScreenCapturer};
-use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager, PhysicalPosition, PhysicalSize};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use vision_router::VisionRouter;
 
 fn toggle_hud_window(app: &tauri::AppHandle) {
     if let Some(hud) = app.get_webview_window("hud") {
@@ -24,12 +27,20 @@ pub fn run() {
 
     let kill_switch = KillSwitch::new();
     let ks_for_setup = kill_switch.clone();
+    let approvals = ApprovalBroker::new();
+    let approvals_for_setup = approvals.clone();
 
     tauri::Builder::default()
         .manage(commands::OsEngineState {
             kill_switch,
-            capturer: Mutex::new(ScreenCapturer::default()),
+            capturer: Arc::new(Mutex::new(ScreenCapturer::default())),
+            approvals,
+            agent_running: Arc::new(AtomicBool::new(false)),
+            vision_router: VisionRouter::from_env().map(Arc::new),
+            brain_cooldowns: ModelCooldowns::default(),
+            copilot_auth: copilot_brain::GitHubCopilotAuth::from_env().map(Arc::new),
         })
+        .plugin(tauri_plugin_opener::init())
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -41,7 +52,14 @@ pub fn run() {
         )
         .setup(move |app| {
             let handle = app.handle().clone();
+            let approvals_for_ks = approvals_for_setup.clone();
             ks_for_setup.spawn_listener(move |reason| {
+                if matches!(
+                    reason,
+                    os_engine::KillReason::DoubleEsc | os_engine::KillReason::HumanMouseOverride
+                ) {
+                    approvals_for_ks.cancel_all();
+                }
                 let _ = handle.emit("airnxy://killswitch", reason);
             });
 
@@ -93,6 +111,18 @@ pub fn run() {
             commands::test_smooth_move,
             commands::emergency_stop,
             commands::locate_ui_element,
+            commands::run_agent_prompt,
+            commands::vision_settings,
+            commands::vision_list_models,
+            commands::vision_save_api_key,
+            commands::vision_select_model,
+            commands::copilot_status,
+            commands::copilot_start_login,
+            commands::copilot_complete_login,
+            commands::copilot_list_models,
+            commands::copilot_set_model,
+            commands::copilot_logout,
+            commands::resolve_approval,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Skydive application");

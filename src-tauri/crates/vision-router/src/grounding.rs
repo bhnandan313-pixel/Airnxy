@@ -58,8 +58,10 @@ pub struct CropWindow {
 
 impl CropWindow {
     pub fn remap_point(&self, crop_x: f32, crop_y: f32) -> (f32, f32) {
-        let full_x = (self.x0 + (crop_x.clamp(0.0, 1000.0) / 1000.0) * self.width).clamp(0.0, 1000.0);
-        let full_y = (self.y0 + (crop_y.clamp(0.0, 1000.0) / 1000.0) * self.height).clamp(0.0, 1000.0);
+        let full_x =
+            (self.x0 + (crop_x.clamp(0.0, 1000.0) / 1000.0) * self.width).clamp(0.0, 1000.0);
+        let full_y =
+            (self.y0 + (crop_y.clamp(0.0, 1000.0) / 1000.0) * self.height).clamp(0.0, 1000.0);
         (full_x, full_y)
     }
 
@@ -70,13 +72,22 @@ impl CropWindow {
     }
 }
 
-pub fn norm_to_screen_px(norm_x: f32, norm_y: f32, orig_width: u32, orig_height: u32) -> (i32, i32) {
+pub fn norm_to_screen_px(
+    norm_x: f32,
+    norm_y: f32,
+    orig_width: u32,
+    orig_height: u32,
+) -> (i32, i32) {
     let sx = ((norm_x.clamp(0.0, 1000.0) / 1000.0) * orig_width as f32).round() as i32;
     let sy = ((norm_y.clamp(0.0, 1000.0) / 1000.0) * orig_height as f32).round() as i32;
     (sx, sy)
 }
 
-pub fn to_grounded_element(raw: RawUiElement, orig_width: u32, orig_height: u32) -> GroundedElement {
+pub fn to_grounded_element(
+    raw: RawUiElement,
+    orig_width: u32,
+    orig_height: u32,
+) -> GroundedElement {
     let norm_x = raw.x.clamp(0.0, 1000.0);
     let norm_y = raw.y.clamp(0.0, 1000.0);
     let (screen_x, screen_y) = norm_to_screen_px(norm_x, norm_y, orig_width, orig_height);
@@ -153,8 +164,12 @@ pub fn crop_zoom_region(
 
     let px0 = ((crop_x0_norm / 1000.0) * img_w as f32).round() as u32;
     let py0 = ((crop_y0_norm / 1000.0) * img_h as f32).round() as u32;
-    let pw = ((0.5 * img_w as f32).round() as u32).min(img_w.saturating_sub(px0)).max(1);
-    let ph = ((0.5 * img_h as f32).round() as u32).min(img_h.saturating_sub(py0)).max(1);
+    let pw = ((0.5 * img_w as f32).round() as u32)
+        .min(img_w.saturating_sub(px0))
+        .max(1);
+    let ph = ((0.5 * img_h as f32).round() as u32)
+        .min(img_h.saturating_sub(py0))
+        .max(1);
 
     let cropped = img.crop_imm(px0, py0, pw, ph);
     let bytes = encode_jpeg(&cropped, jpeg_quality)?;

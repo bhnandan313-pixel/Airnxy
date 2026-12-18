@@ -1,10 +1,15 @@
 use crate::overlay::{OverlayEvent, OverlayShape, OverlayTheme, new_shape_id};
+use copilot_brain::{
+    AgentMode, AgentProviderMode, ApprovalBroker, CopilotAgent, CopilotModel, CopilotStatus,
+    DeviceCodeResponse, GitHubCopilotAuth, ModelCooldowns,
+};
 use os_engine::{Actuator, CaptureMeta, KillReason, KillSwitch, MouseSpeed, ScreenCapturer};
 use serde::Serialize;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
-use vision_router::{GroundingResult, VisionRouter};
+use vision_router::{GroundingResult, VisionModel, VisionRouter, VisionSettings};
 
 const OVERLAY_EVENT_NAME: &str = "skydive:overlay";
 
@@ -77,7 +82,11 @@ pub fn clear_overlay(app: AppHandle) -> Result<(), String> {
 
 /// Simulates a multi-step Skydive "Guide Mode" walkthrough right over your real desktop.
 #[tauri::command]
-pub fn run_guide_demo(app: AppHandle, prompt: String, theme: Option<OverlayTheme>) -> Result<(), String> {
+pub fn run_guide_demo(
+    app: AppHandle,
+    prompt: String,
+    theme: Option<OverlayTheme>,
+) -> Result<(), String> {
     let t = theme.unwrap_or_default();
     let user_goal = if prompt.trim().is_empty() {
         "Guide me through this screen".to_string()
@@ -145,7 +154,203 @@ pub fn run_guide_demo(app: AppHandle, prompt: String, theme: Option<OverlayTheme
 
 pub struct OsEngineState {
     pub kill_switch: KillSwitch,
-    pub capturer: Mutex<ScreenCapturer>,
+    pub capturer: Arc<Mutex<ScreenCapturer>>,
+    pub approvals: ApprovalBroker,
+    pub agent_running: Arc<AtomicBool>,
+    pub vision_router: Result<Arc<VisionRouter>, String>,
+    pub brain_cooldowns: ModelCooldowns,
+    pub copilot_auth: Result<Arc<GitHubCopilotAuth>, String>,
+}
+
+struct AgentRunGuard(Arc<AtomicBool>);
+
+impl Drop for AgentRunGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[tauri::command]
+pub async fn run_agent_prompt(
+    app: AppHandle,
+    state: State<'_, OsEngineState>,
+    prompt: String,
+    mode: AgentMode,
+    provider_mode: AgentProviderMode,
+    mouse_speed: Option<MouseSpeed>,
+) -> Result<(), String> {
+    let (vision_router, openrouter_api_key) = match provider_mode {
+        AgentProviderMode::CopilotOnly => (None, None),
+        AgentProviderMode::Hybrid => {
+            let vision_router = state
+                .vision_router
+                .as_ref()
+                .map_err(Clone::clone)
+                .map(Arc::clone)?;
+            let api_key = vision_router.configured_api_key()?;
+            (Some(vision_router), api_key)
+        }
+    };
+    let copilot_auth = match &state.copilot_auth {
+        Ok(auth) => Some(Arc::clone(auth)),
+        Err(error) if provider_mode == AgentProviderMode::CopilotOnly => {
+            return Err(error.clone());
+        }
+        Err(_) => None,
+    };
+    if provider_mode == AgentProviderMode::CopilotOnly
+        && !copilot_auth
+            .as_ref()
+            .ok_or_else(|| "Connect GitHub Copilot before using Copilot-only mode.".to_string())?
+            .is_connected()?
+    {
+        return Err("Connect GitHub Copilot before using Copilot-only mode.".to_string());
+    }
+    let copilot_auth_error = state.copilot_auth.as_ref().err().cloned();
+    let agent = CopilotAgent::from_env(
+        Arc::clone(&state.capturer),
+        state.kill_switch.clone(),
+        state.approvals.clone(),
+        vision_router,
+        Arc::clone(&state.brain_cooldowns),
+        openrouter_api_key,
+        copilot_auth,
+        copilot_auth_error,
+        provider_mode,
+    )?;
+    let running = Arc::clone(&state.agent_running);
+    running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .map_err(|_| "An agent run is already active".to_string())?;
+    state.kill_switch.reset();
+
+    let speed = mouse_speed.unwrap_or_default();
+    let run_guard = AgentRunGuard(running);
+
+    tauri::async_runtime::spawn(async move {
+        let _run_guard = run_guard;
+        let app_for_emit = app.clone();
+        agent
+            .run_prompt(prompt, mode, speed, move |event| {
+                let _ = app_for_emit.emit("airnxy://agent-event", &event);
+            })
+            .await;
+    });
+
+    Ok(())
+}
+
+#[tauri::command]
+pub fn vision_settings(state: State<'_, OsEngineState>) -> Result<VisionSettings, String> {
+    state
+        .vision_router
+        .as_ref()
+        .map_err(Clone::clone)?
+        .settings()
+}
+
+#[tauri::command]
+pub async fn vision_list_models(
+    state: State<'_, OsEngineState>,
+) -> Result<Vec<VisionModel>, String> {
+    state
+        .vision_router
+        .as_ref()
+        .map_err(Clone::clone)?
+        .list_vision_models()
+        .await
+}
+
+#[tauri::command]
+pub async fn vision_save_api_key(
+    state: State<'_, OsEngineState>,
+    api_key: String,
+) -> Result<Vec<VisionModel>, String> {
+    state
+        .vision_router
+        .as_ref()
+        .map_err(Clone::clone)?
+        .save_api_key(api_key)
+        .await
+}
+
+#[tauri::command]
+pub fn vision_select_model(
+    state: State<'_, OsEngineState>,
+    model_id: String,
+) -> Result<(), String> {
+    state
+        .vision_router
+        .as_ref()
+        .map_err(Clone::clone)?
+        .select_model(model_id)
+}
+
+#[tauri::command]
+pub fn copilot_status(state: State<'_, OsEngineState>) -> Result<CopilotStatus, String> {
+    state.copilot_auth.as_ref().map_err(Clone::clone)?.status()
+}
+
+#[tauri::command]
+pub async fn copilot_start_login(
+    state: State<'_, OsEngineState>,
+) -> Result<DeviceCodeResponse, String> {
+    state
+        .copilot_auth
+        .as_ref()
+        .map_err(Clone::clone)?
+        .start_device_flow()
+        .await
+}
+
+#[tauri::command]
+pub async fn copilot_complete_login(
+    state: State<'_, OsEngineState>,
+    device_code: String,
+    initial_interval_secs: u64,
+    expires_in_secs: u64,
+) -> Result<CopilotStatus, String> {
+    state
+        .copilot_auth
+        .as_ref()
+        .map_err(Clone::clone)?
+        .poll_until_authorized(&device_code, initial_interval_secs, expires_in_secs)
+        .await
+}
+
+#[tauri::command]
+pub async fn copilot_list_models(
+    state: State<'_, OsEngineState>,
+) -> Result<Vec<CopilotModel>, String> {
+    state
+        .copilot_auth
+        .as_ref()
+        .map_err(Clone::clone)?
+        .list_models()
+        .await
+}
+
+#[tauri::command]
+pub fn copilot_set_model(state: State<'_, OsEngineState>, model_id: String) -> Result<(), String> {
+    state
+        .copilot_auth
+        .as_ref()
+        .map_err(Clone::clone)?
+        .set_selected_model(model_id)
+}
+
+#[tauri::command]
+pub fn copilot_logout(state: State<'_, OsEngineState>) -> Result<(), String> {
+    state.copilot_auth.as_ref().map_err(Clone::clone)?.logout()
+}
+
+#[tauri::command]
+pub fn resolve_approval(
+    state: State<'_, OsEngineState>,
+    request_id: String,
+    approved: bool,
+) -> bool {
+    state.approvals.resolve(&request_id, approved)
 }
 
 #[derive(Clone, Serialize)]
@@ -197,6 +402,7 @@ pub async fn test_smooth_move(
 #[tauri::command]
 pub fn emergency_stop(app: AppHandle, state: State<'_, OsEngineState>) {
     state.kill_switch.trigger_abort();
+    state.approvals.cancel_all();
     let _ = app.emit("airnxy://killswitch", KillReason::ManualStop);
 }
 
@@ -228,7 +434,7 @@ pub async fn locate_ui_element(
     };
 
     // 2. Ground target via OpenRouter Vision
-    let router = VisionRouter::from_env()?;
+    let router = state.vision_router.as_ref().map_err(Clone::clone)?;
     let result = router
         .locate_on_screen(
             &frame.jpeg_bytes,

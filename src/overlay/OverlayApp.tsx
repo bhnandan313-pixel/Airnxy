@@ -1,15 +1,68 @@
 import { useEffect, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type {
+  AgentEvent,
   OverlayEvent,
   OverlayShape,
   VisionCalloutPayload,
 } from '../types/skydive';
 import { ArrowCallout } from './ArrowCallout';
 import { CircleHighlight } from './CircleHighlight';
+import { GhostCursor } from './GhostCursor';
+
+type AgentOverlayEvent = Extract<AgentEvent, { type: 'overlay' }>;
+
+function toOverlayShape(command: AgentOverlayEvent): OverlayShape | null {
+  const clampCoordinate = (value: number) =>
+    Math.max(0, Math.min(1000, value));
+
+  switch (command.kind) {
+    case 'arrow_note':
+      return {
+        kind: 'arrow_note',
+        id: command.id,
+        x: clampCoordinate(command.norm_x),
+        y: clampCoordinate(command.norm_y),
+        text: command.text,
+        accent_color: command.color,
+        text_color: '#f8fafc',
+        bg_color: command.bg_color,
+        animate_typewriter: true,
+        ttl_ms: Math.max(1, Math.min(60, command.duration_sec)) * 1000,
+      };
+    case 'circle':
+      return {
+        kind: 'circle_highlight',
+        id: command.id,
+        x: clampCoordinate(command.norm_x),
+        y: clampCoordinate(command.norm_y),
+        radius_px: Math.max(22, Math.min(180, command.radius)),
+        label: command.label,
+        accent_color: command.color,
+        text_color: '#f8fafc',
+        bg_color: '#090d16',
+        ttl_ms: 8000,
+      };
+    case 'toast':
+      return {
+        kind: 'toast_banner',
+        id: command.id,
+        text: command.text,
+        accent_color: command.color,
+        text_color: '#f8fafc',
+        bg_color: command.bg_color,
+        ttl_ms: 8000,
+      };
+    case 'clear':
+      return null;
+  }
+}
 
 export function OverlayApp() {
   const [shapes, setShapes] = useState<OverlayShape[]>([]);
+  const [ghostCursor, setGhostCursor] = useState<{ x: number; y: number } | null>(
+    null,
+  );
   const [viewport, setViewport] = useState({
     w: window.innerWidth,
     h: window.innerHeight,
@@ -22,17 +75,17 @@ export function OverlayApp() {
 
     const timers = new Map<string, number>();
 
-    const unlistenPromise = listen<OverlayEvent>('skydive:overlay', (event) => {
-      const payload = event.payload;
-      if (payload.action === 'clear_all') {
-        timers.forEach((t) => window.clearTimeout(t));
-        timers.clear();
-        setShapes([]);
-        return;
-      }
+    const clearShapes = () => {
+      timers.forEach((timer) => window.clearTimeout(timer));
+      timers.clear();
+      setShapes([]);
+    };
 
-      const shape = payload.shape;
+    const addShape = (shape: OverlayShape) => {
       setShapes((prev) => [...prev.filter((s) => s.id !== shape.id), shape]);
+
+      const previousTimer = timers.get(shape.id);
+      if (previousTimer !== undefined) window.clearTimeout(previousTimer);
 
       if (shape.ttl_ms !== null) {
         const timerId = window.setTimeout(() => {
@@ -41,7 +94,38 @@ export function OverlayApp() {
         }, shape.ttl_ms);
         timers.set(shape.id, timerId);
       }
+    };
+
+    const unlistenPromise = listen<OverlayEvent>('skydive:overlay', (event) => {
+      const payload = event.payload;
+      if (payload.action === 'clear_all') {
+        clearShapes();
+        return;
+      }
+
+      addShape(payload.shape);
     });
+
+    const agentUnlistenPromise = listen<AgentEvent>(
+      'airnxy://agent-event',
+      ({ payload }) => {
+        if (payload.type === 'overlay') {
+          if (payload.kind === 'clear') {
+            clearShapes();
+          } else {
+            const shape = toOverlayShape(payload);
+            if (shape) addShape(shape);
+          }
+        } else if (payload.type === 'ghost_cursor') {
+          setGhostCursor({ x: payload.x, y: payload.y });
+        }
+      },
+    );
+
+    const cursorUnlistenPromise = listen<{ x: number; y: number }>(
+      'airnxy://ghost-cursor',
+      ({ payload }) => setGhostCursor(payload),
+    );
 
     const visionUnlistenPromise = listen<VisionCalloutPayload>(
       'airnxy://vision-callout',
@@ -72,6 +156,8 @@ export function OverlayApp() {
       window.removeEventListener('resize', onResize);
       timers.forEach((t) => window.clearTimeout(t));
       unlistenPromise.then((fn) => fn());
+      agentUnlistenPromise.then((fn) => fn());
+      cursorUnlistenPromise.then((fn) => fn());
       visionUnlistenPromise.then((fn) => fn());
     };
   }, []);
@@ -113,6 +199,7 @@ export function OverlayApp() {
           </div>
         );
       })}
+      {ghostCursor && <GhostCursor x={ghostCursor.x} y={ghostCursor.y} />}
     </div>
   );
 }

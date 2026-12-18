@@ -1,0 +1,362 @@
+use os_engine::ClickButton;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentMode {
+    /// Draws arrows, circles, and notes on the overlay; OS actions are blocked.
+    Guide,
+    /// Full autonomous mouse & keyboard control (gated by 2-Tier Safeguards).
+    Act,
+}
+
+impl Default for AgentMode {
+    fn default() -> Self {
+        Self::Guide
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "tool", content = "args", rename_all = "snake_case")]
+pub enum AgentToolCall {
+    // --- Perception (Path B) ---
+    LocateOnScreen {
+        query: String,
+        #[serde(default)]
+        zoom_precision: bool,
+    },
+
+    // --- Overlay / Teach Tools ---
+    DrawArrowNote {
+        x: f32,
+        y: f32,
+        text: String,
+        #[serde(default = "default_accent_color")]
+        color: String,
+        #[serde(default = "default_bg_color")]
+        bg_color: String,
+        #[serde(default = "default_duration_sec")]
+        duration_sec: u32,
+    },
+    DrawCircle {
+        x: f32,
+        y: f32,
+        #[serde(default = "default_circle_radius")]
+        radius: f32,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default = "default_accent_color")]
+        color: String,
+    },
+    ShowToastText {
+        text: String,
+        #[serde(default = "default_text_color")]
+        color: String,
+        #[serde(default = "default_bg_color")]
+        bg_color: String,
+    },
+    ClearOverlay,
+
+    // --- Desktop Action Tools (Act Mode + 2-Tier Safeguards) ---
+    Click {
+        x: f32,
+        y: f32,
+        #[serde(default = "default_click_button")]
+        button: ClickButton,
+        #[serde(default)]
+        double_click: bool,
+        /// Optional description of the UI target to aid Tier-1 safeguard checks.
+        #[serde(default)]
+        target_label: Option<String>,
+    },
+    TypeText {
+        text: String,
+        #[serde(default)]
+        press_enter: bool,
+    },
+    PressHotkey {
+        keys: Vec<String>,
+    },
+    Scroll {
+        x: f32,
+        y: f32,
+        delta_y: i32,
+    },
+    Wait {
+        ms: u64,
+    },
+}
+
+fn default_accent_color() -> String {
+    "#38BDF8".to_string()
+}
+fn default_text_color() -> String {
+    "#F8FAFC".to_string()
+}
+fn default_bg_color() -> String {
+    "#0F172A".to_string()
+}
+fn default_duration_sec() -> u32 {
+    8
+}
+fn default_circle_radius() -> f32 {
+    28.0
+}
+fn default_click_button() -> ClickButton {
+    ClickButton::Left
+}
+
+/// Overlay drawing directives pushed to Window 2 (`overlay`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OverlayCommand {
+    ArrowNote {
+        id: String,
+        norm_x: f32,
+        norm_y: f32,
+        text: String,
+        color: String,
+        bg_color: String,
+        duration_sec: u32,
+    },
+    Circle {
+        id: String,
+        norm_x: f32,
+        norm_y: f32,
+        radius: f32,
+        label: Option<String>,
+        color: String,
+    },
+    Toast {
+        id: String,
+        text: String,
+        color: String,
+        bg_color: String,
+    },
+    Clear,
+}
+
+/// Tier-2 Human-in-the-Loop approval prompt sent to Window 1 (`hud`).
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub action_summary: String,
+    pub reason: String,
+    pub risk_level: String,
+    pub norm_x: Option<f32>,
+    pub norm_y: Option<f32>,
+}
+
+/// Real-time events emitted by the agent loop to Tauri / React.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AgentEvent {
+    Status { stage: String, message: String },
+    Overlay(OverlayCommand),
+    GhostCursor { x: i32, y: i32 },
+    ApprovalRequired(ApprovalRequest),
+    AssistantMessage { text: String },
+    Aborted { reason: String },
+    Error { message: String },
+    Done,
+}
+
+impl AgentToolCall {
+    pub fn parse(name: &str, raw_args: &str) -> Result<Self, String> {
+        let args_val: Value = if raw_args.trim().is_empty() {
+            json!({})
+        } else {
+            serde_json::from_str(raw_args)
+                .map_err(|e| format!("Invalid JSON arguments for tool '{name}': {e}"))?
+        };
+
+        let tagged = match name {
+            "clear_overlay" => json!({ "tool": "clear_overlay" }),
+            other => json!({ "tool": other, "args": args_val }),
+        };
+
+        serde_json::from_value(tagged)
+            .map_err(|e| format!("Failed to deserialize tool '{name}': {e}"))
+    }
+
+    pub fn is_desktop_action(&self) -> bool {
+        matches!(
+            self,
+            Self::Click { .. }
+                | Self::TypeText { .. }
+                | Self::PressHotkey { .. }
+                | Self::Scroll { .. }
+        )
+    }
+}
+
+/// OpenAI / OpenRouter tool definitions sent to the brain model.
+/// In `Guide` mode, desktop control tools are withheld from the schema entirely.
+pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
+    let mut tools = vec![
+        json!({
+            "type": "function",
+            "function": {
+                "name": "locate_on_screen",
+                "description": "Captures the live screen and uses the Vision Grounding pipeline to find exact normalized [0..1000] coordinates for a UI button, icon, menu, or text field. Always call this before clicking or drawing arrows.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Specific visual description of the target UI element (e.g. 'Settings gear icon at bottom-left of VS Code')." },
+                        "zoom_precision": { "type": "boolean", "description": "Set true for tiny icons or dense toolbars (Excel, VS Code, Photoshop) to trigger a 2x zoom refinement." }
+                    },
+                    "required": ["query"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "draw_arrow_note",
+                "description": "Draws an animated arrow pointing to normalized screen coordinates (x, y) in [0..1000] with a live typewriter note beside it.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number", "description": "Normalized X coordinate in 0..1000." },
+                        "y": { "type": "number", "description": "Normalized Y coordinate in 0..1000." },
+                        "text": { "type": "string", "description": "Short, clear instruction shown beside the arrow." },
+                        "color": { "type": "string", "description": "Hex accent color for arrow and border (default #38BDF8)." },
+                        "bg_color": { "type": "string", "description": "Hex background color for note pill (default #0F172A)." },
+                        "duration_sec": { "type": "integer", "description": "Seconds to keep the callout visible (default 8)." }
+                    },
+                    "required": ["x", "y", "text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "draw_circle",
+                "description": "Draws a hand-drawn style animated highlight circle around a target at normalized (x, y) in [0..1000].",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number" },
+                        "y": { "type": "number" },
+                        "radius": { "type": "number", "description": "Circle radius in pixels (default 28)." },
+                        "label": { "type": "string", "description": "Optional short tag near the circle." },
+                        "color": { "type": "string", "description": "Hex stroke color (default #38BDF8)." }
+                    },
+                    "required": ["x", "y"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "show_toast_text",
+                "description": "Shows a clean floating guidance message on the overlay without pointing to a specific button.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "color": { "type": "string" },
+                        "bg_color": { "type": "string" }
+                    },
+                    "required": ["text"]
+                }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "clear_overlay",
+                "description": "Erases all current arrows, circles, and notes from the transparent overlay.",
+                "parameters": { "type": "object", "properties": {} }
+            }
+        }),
+        json!({
+            "type": "function",
+            "function": {
+                "name": "wait",
+                "description": "Pauses for a short duration in milliseconds (max 5000ms) while an app or menu finishes loading.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "ms": { "type": "integer" }
+                    },
+                    "required": ["ms"]
+                }
+            }
+        }),
+    ];
+
+    if mode == AgentMode::Act {
+        tools.extend([
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "click",
+                    "description": "Smoothly moves the mouse to normalized (x, y) in [0..1000] and clicks.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                            "double_click": { "type": "boolean" },
+                            "target_label": { "type": "string", "description": "Name of the button or element being clicked (required for safety auditing)." }
+                        },
+                        "required": ["x", "y", "target_label"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "type_text",
+                    "description": "Types text into the currently focused input or editor.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "text": { "type": "string" },
+                            "press_enter": { "type": "boolean" }
+                        },
+                        "required": ["text"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "press_hotkey",
+                    "description": "Presses a keyboard shortcut such as ['ctrl', 's'] or ['win', 'r'].",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "keys": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            }
+                        },
+                        "required": ["keys"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "scroll",
+                    "description": "Moves cursor to normalized (x, y) and scrolls vertically (positive = down, negative = up).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "delta_y": { "type": "integer" }
+                        },
+                        "required": ["x", "y", "delta_y"]
+                    }
+                }
+            }),
+        ]);
+    }
+
+    tools
+}

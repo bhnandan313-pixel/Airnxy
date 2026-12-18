@@ -1,7 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use image::{
-    codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, RgbaImage,
-};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage, RgbaImage};
 use serde::Serialize;
 use xcap::Monitor;
 
@@ -23,7 +21,10 @@ pub struct CapturedFrame {
 impl CapturedFrame {
     /// Ready to pass straight into OpenRouter Vision in Phase 3.
     pub fn to_data_url(&self) -> String {
-        format!("data:image/jpeg;base64,{}", STANDARD.encode(&self.jpeg_bytes))
+        format!(
+            "data:image/jpeg;base64,{}",
+            STANDARD.encode(&self.jpeg_bytes)
+        )
     }
 }
 
