@@ -1,0 +1,12 @@
+[package]
+name = "os-engine"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+xcap = "0.0.14"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+enigo = "0.2"
+rdev = "0.5"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }

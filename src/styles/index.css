@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background: transparent !important;
+  overflow: hidden;
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+@keyframes skydive-draw {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes skydive-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.95;
+  }
+  50% {
+    transform: scale(1.4);
+    opacity: 0.35;
+  }
+}
+
+@keyframes skydive-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-skydive-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: skydive-draw 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-skydive-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: skydive-pulse 1.6s ease-in-out infinite;
+}
+
+.animate-skydive-pop {
+  animation: skydive-pop 0.22s ease-out forwards;
+}
