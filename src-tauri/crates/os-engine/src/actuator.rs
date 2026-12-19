@@ -4,18 +4,13 @@ use serde::{Deserialize, Serialize};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MouseSpeed {
     Slow,
+    #[default]
     Normal,
     Fast,
-}
-
-impl Default for MouseSpeed {
-    fn default() -> Self {
-        Self::Normal
-    }
 }
 
 impl MouseSpeed {
@@ -51,6 +46,19 @@ struct ActiveGuard<'a>(&'a KillSwitch);
 impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.set_agent_active(false);
+    }
+}
+
+struct ModifierGuard<'a> {
+    enigo: &'a mut Enigo,
+    pressed: Vec<Key>,
+}
+
+impl Drop for ModifierGuard<'_> {
+    fn drop(&mut self) {
+        for &key in self.pressed.iter().rev() {
+            let _ = self.enigo.key(key, Direction::Release);
+        }
     }
 }
 
@@ -219,21 +227,25 @@ impl Actuator {
         let mut enigo = Self::new_enigo()?;
         let (mods, trigger) = parsed.split_at(parsed.len() - 1);
 
+        let mut guard = ModifierGuard {
+            enigo: &mut enigo,
+            pressed: Vec::with_capacity(mods.len()),
+        };
+
         for &m in mods {
-            enigo
+            self.check_abort()?;
+            guard
+                .enigo
                 .key(m, Direction::Press)
                 .map_err(|e| format!("hotkey press failed: {e}"))?;
+            guard.pressed.push(m);
         }
 
-        enigo
+        self.check_abort()?;
+        guard
+            .enigo
             .key(trigger[0], Direction::Click)
-            .map_err(|e| format!("hotkey click failed: {e}"))?;
-
-        for &m in mods.iter().rev() {
-            let _ = enigo.key(m, Direction::Release);
-        }
-
-        Ok(())
+            .map_err(|e| format!("hotkey trigger click failed: {e}"))
     }
 
     pub fn scroll(&self, delta_y: i32) -> Result<(), String> {
@@ -245,7 +257,7 @@ impl Actuator {
     }
 }
 
-fn parse_key(raw: &str) -> Result<Key, String> {
+pub fn parse_key(raw: &str) -> Result<Key, String> {
     match raw.trim().to_lowercase().as_str() {
         "ctrl" | "control" => Ok(Key::Control),
         "shift" => Ok(Key::Shift),
@@ -257,11 +269,44 @@ fn parse_key(raw: &str) -> Result<Key, String> {
         "backspace" => Ok(Key::Backspace),
         "delete" | "del" => Ok(Key::Delete),
         "space" => Ok(Key::Space),
-        "up" => Ok(Key::UpArrow),
-        "down" => Ok(Key::DownArrow),
-        "left" => Ok(Key::LeftArrow),
-        "right" => Ok(Key::RightArrow),
+        "up" | "arrowup" => Ok(Key::UpArrow),
+        "down" | "arrowdown" => Ok(Key::DownArrow),
+        "left" | "arrowleft" => Ok(Key::LeftArrow),
+        "right" | "arrowright" => Ok(Key::RightArrow),
+        "home" => Ok(Key::Home),
+        "end" => Ok(Key::End),
+        "pageup" | "pgup" => Ok(Key::PageUp),
+        "pagedown" | "pgdn" => Ok(Key::PageDown),
+        "capslock" => Ok(Key::CapsLock),
+        "f1" => Ok(Key::F1),
+        "f2" => Ok(Key::F2),
+        "f3" => Ok(Key::F3),
+        "f4" => Ok(Key::F4),
+        "f5" => Ok(Key::F5),
+        "f6" => Ok(Key::F6),
+        "f7" => Ok(Key::F7),
+        "f8" => Ok(Key::F8),
+        "f9" => Ok(Key::F9),
+        "f10" => Ok(Key::F10),
+        "f11" => Ok(Key::F11),
+        "f12" => Ok(Key::F12),
         single if single.chars().count() == 1 => Ok(Key::Unicode(single.chars().next().unwrap())),
         other => Err(format!("Unsupported hotkey token: '{other}'")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_key;
+    use enigo::Key;
+
+    #[test]
+    fn parses_navigation_and_function_keys() {
+        assert!(matches!(parse_key("home"), Ok(Key::Home)));
+        assert!(matches!(parse_key("PageUp"), Ok(Key::PageUp)));
+        assert!(matches!(parse_key("arrowleft"), Ok(Key::LeftArrow)));
+        assert!(matches!(parse_key("f12"), Ok(Key::F12)));
+        assert!(matches!(parse_key("capslock"), Ok(Key::CapsLock)));
+        assert!(parse_key("f13").is_err());
     }
 }

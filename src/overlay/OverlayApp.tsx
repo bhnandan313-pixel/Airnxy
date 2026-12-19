@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import type {
   AgentEvent,
@@ -7,15 +7,13 @@ import type {
   VisionCalloutPayload,
 } from '../types/skydive';
 import { ArrowCallout } from './ArrowCallout';
+import { clampCoordinate, normalizeTtlMs } from './bounds';
 import { CircleHighlight } from './CircleHighlight';
 import { GhostCursor } from './GhostCursor';
 
 type AgentOverlayEvent = Extract<AgentEvent, { type: 'overlay' }>;
 
 function toOverlayShape(command: AgentOverlayEvent): OverlayShape | null {
-  const clampCoordinate = (value: number) =>
-    Math.max(0, Math.min(1000, value));
-
   switch (command.kind) {
     case 'arrow_note':
       return {
@@ -28,7 +26,7 @@ function toOverlayShape(command: AgentOverlayEvent): OverlayShape | null {
         text_color: '#f8fafc',
         bg_color: command.bg_color,
         animate_typewriter: true,
-        ttl_ms: Math.max(1, Math.min(60, command.duration_sec)) * 1000,
+        ttl_ms: normalizeTtlMs(command.duration_sec),
       };
     case 'circle':
       return {
@@ -41,7 +39,7 @@ function toOverlayShape(command: AgentOverlayEvent): OverlayShape | null {
         accent_color: command.color,
         text_color: '#f8fafc',
         bg_color: '#090d16',
-        ttl_ms: 8000,
+        ttl_ms: normalizeTtlMs(8),
       };
     case 'toast':
       return {
@@ -51,7 +49,7 @@ function toOverlayShape(command: AgentOverlayEvent): OverlayShape | null {
         accent_color: command.color,
         text_color: '#f8fafc',
         bg_color: command.bg_color,
-        ttl_ms: 8000,
+        ttl_ms: normalizeTtlMs(8),
       };
     case 'clear':
       return null;
@@ -60,6 +58,7 @@ function toOverlayShape(command: AgentOverlayEvent): OverlayShape | null {
 
 export function OverlayApp() {
   const [shapes, setShapes] = useState<OverlayShape[]>([]);
+  const timersRef = useRef<Map<string, number>>(new Map());
   const [ghostCursor, setGhostCursor] = useState<{ x: number; y: number } | null>(
     null,
   );
@@ -68,32 +67,63 @@ export function OverlayApp() {
     h: window.innerHeight,
   });
 
+  const clearAllTimers = useCallback(() => {
+    timersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    timersRef.current.clear();
+  }, []);
+
+  const removeShape = useCallback((id: string) => {
+    const timerId = timersRef.current.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      timersRef.current.delete(id);
+    }
+    setShapes((prev) => prev.filter((shape) => shape.id !== id));
+  }, []);
+
+  const addShape = useCallback(
+    (shape: OverlayShape) => {
+      const previousTimer = timersRef.current.get(shape.id);
+      if (previousTimer !== undefined) {
+        window.clearTimeout(previousTimer);
+        timersRef.current.delete(shape.id);
+      }
+
+      const safeShape: OverlayShape = {
+        ...shape,
+        ...(shape.kind === 'arrow_note' || shape.kind === 'circle_highlight'
+          ? {
+              x: clampCoordinate(shape.x),
+              y: clampCoordinate(shape.y),
+            }
+          : {}),
+        ttl_ms:
+          shape.ttl_ms === null ? null : normalizeTtlMs(shape.ttl_ms / 1000),
+      };
+      setShapes((prev) => [
+        ...prev.filter((existing) => existing.id !== safeShape.id),
+        safeShape,
+      ]);
+
+      if (safeShape.ttl_ms !== null) {
+        const timerId = window.setTimeout(
+          () => removeShape(safeShape.id),
+          safeShape.ttl_ms,
+        );
+        timersRef.current.set(safeShape.id, timerId);
+      }
+    },
+    [removeShape],
+  );
+
   useEffect(() => {
     const onResize = () =>
       setViewport({ w: window.innerWidth, h: window.innerHeight });
     window.addEventListener('resize', onResize);
 
-    const timers = new Map<string, number>();
-
     const clearShapes = () => {
-      timers.forEach((timer) => window.clearTimeout(timer));
-      timers.clear();
+      clearAllTimers();
       setShapes([]);
-    };
-
-    const addShape = (shape: OverlayShape) => {
-      setShapes((prev) => [...prev.filter((s) => s.id !== shape.id), shape]);
-
-      const previousTimer = timers.get(shape.id);
-      if (previousTimer !== undefined) window.clearTimeout(previousTimer);
-
-      if (shape.ttl_ms !== null) {
-        const timerId = window.setTimeout(() => {
-          setShapes((prev) => prev.filter((s) => s.id !== shape.id));
-          timers.delete(shape.id);
-        }, shape.ttl_ms);
-        timers.set(shape.id, timerId);
-      }
     };
 
     const unlistenPromise = listen<OverlayEvent>('skydive:overlay', (event) => {
@@ -142,25 +172,19 @@ export function OverlayApp() {
           animate_typewriter: true,
           ttl_ms: 12000,
         };
-        setShapes((prev) => [...prev, shape]);
-
-        const timerId = window.setTimeout(() => {
-          setShapes((prev) => prev.filter((s) => s.id !== shape.id));
-          timers.delete(shape.id);
-        }, shape.ttl_ms ?? 12000);
-        timers.set(shape.id, timerId);
+        addShape(shape);
       },
     );
 
     return () => {
       window.removeEventListener('resize', onResize);
-      timers.forEach((t) => window.clearTimeout(t));
+      clearAllTimers();
       unlistenPromise.then((fn) => fn());
       agentUnlistenPromise.then((fn) => fn());
       cursorUnlistenPromise.then((fn) => fn());
       visionUnlistenPromise.then((fn) => fn());
     };
-  }, []);
+  }, [addShape, clearAllTimers]);
 
   return (
     <div className="pointer-events-none fixed inset-0 bg-transparent select-none">

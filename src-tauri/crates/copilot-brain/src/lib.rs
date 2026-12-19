@@ -3,7 +3,9 @@ pub mod github_auth;
 pub mod safeguards;
 pub mod tools;
 
-pub use agent::{AgentProviderMode, BrainConfig, CopilotAgent, ModelCooldowns};
+pub use agent::{
+    clear_model_cooldowns, AgentProviderMode, BrainConfig, CopilotAgent, ModelCooldowns,
+};
 pub use github_auth::{CopilotModel, CopilotStatus, DeviceCodeResponse, GitHubCopilotAuth};
 pub use safeguards::{evaluate_action, ApprovalBroker, SafeguardVerdict};
 pub use tools::{AgentEvent, AgentMode, AgentToolCall, ApprovalRequest, OverlayCommand};

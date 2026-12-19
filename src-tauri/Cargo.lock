@@ -3148,6 +3148,7 @@ dependencies = [
  "rdev",
  "serde",
  "uiautomation",
+ "windows-sys 0.59.0",
  "xcap",
 ]
 

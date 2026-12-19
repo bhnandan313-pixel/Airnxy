@@ -182,6 +182,14 @@ impl VisionRouter {
         })
     }
 
+    pub fn clear_cooldowns(&self) -> Result<(), String> {
+        self.cooldowns
+            .lock()
+            .map_err(|_| "Vision model cooldown state poisoned".to_string())?
+            .clear();
+        Ok(())
+    }
+
     pub fn configured_api_key(&self) -> Result<Option<String>, String> {
         let api_key = self.config_snapshot()?.api_key;
         Ok((!api_key.is_empty()).then_some(api_key))
@@ -205,6 +213,8 @@ impl VisionRouter {
             .write()
             .map_err(|_| "Vision router configuration lock poisoned".to_string())?;
         config.api_key = api_key;
+        drop(config);
+        self.clear_cooldowns()?;
         Ok(models)
     }
 
@@ -218,6 +228,7 @@ impl VisionRouter {
             .write()
             .map_err(|_| "Vision router configuration lock poisoned".to_string())?
             .selected_model = Some(model_id);
+        self.clear_cooldowns()?;
         Ok(())
     }
 
@@ -447,7 +458,7 @@ impl VisionRouter {
                     reason: format!("rate limited (429): {body}"),
                 }),
                 404 => Err(CallError::SwitchModel {
-                    cooldown_secs: 3600, // Model rotated out of OpenRouter
+                    cooldown_secs: 600, // Model rotated out of OpenRouter
                     reason: format!("model unavailable (404): {body}"),
                 }),
                 _ => Err(CallError::SwitchModel {
@@ -546,7 +557,7 @@ async fn list_vision_models_with_key(
     let mut models = response
         .data
         .into_iter()
-        .filter(|model| supports_image_input(model))
+        .filter(supports_image_input)
         .map(|model| {
             let is_free = model.pricing.as_ref().is_some_and(|pricing| {
                 is_zero_price(pricing.prompt.as_deref())
@@ -619,11 +630,24 @@ fn load_keyring_secret(account: &str) -> Result<Option<String>, String> {
     }
 }
 
+fn strip_markdown_fences(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(without_open) = trimmed.strip_prefix("```") {
+        let after_lang = without_open
+            .find('\n')
+            .map(|idx| &without_open[idx + 1..])
+            .unwrap_or(without_open);
+        after_lang.strip_suffix("```").unwrap_or(after_lang).trim()
+    } else {
+        trimmed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         candidate_models, is_zero_price, supports_image_input, ModelArchitecture, ModelEntry,
-        ModelPricing, VisionRouterConfig, VisionTier,
+        ModelPricing, VisionRouter, VisionRouterConfig, VisionTier,
     };
 
     fn test_config() -> VisionRouterConfig {
@@ -675,17 +699,14 @@ mod tests {
         assert!(is_zero_price(Some("0.0000000")));
         assert!(!is_zero_price(Some("0.000001")));
     }
-}
 
-fn strip_markdown_fences(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    if let Some(without_open) = trimmed.strip_prefix("```") {
-        let after_lang = without_open
-            .find('\n')
-            .map(|idx| &without_open[idx + 1..])
-            .unwrap_or(without_open);
-        after_lang.strip_suffix("```").unwrap_or(after_lang).trim()
-    } else {
-        trimmed
+    #[test]
+    fn model_cooldowns_can_be_cleared() {
+        let router = VisionRouter::new(test_config()).unwrap();
+        router.set_cooldown("vision/model", 600).unwrap();
+
+        router.clear_cooldowns().unwrap();
+
+        assert!(!router.is_in_cooldown("vision/model").unwrap());
     }
 }

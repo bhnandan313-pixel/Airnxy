@@ -20,6 +20,14 @@ const MAX_AGENT_STEPS: usize = 12;
 
 pub type ModelCooldowns = Arc<Mutex<HashMap<String, Instant>>>;
 
+pub fn clear_model_cooldowns(cooldowns: &ModelCooldowns) -> Result<(), String> {
+    cooldowns
+        .lock()
+        .map_err(|_| "Brain model cooldown state poisoned".to_string())?
+        .clear();
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProviderMode {
@@ -117,6 +125,11 @@ pub struct CopilotAgent {
 }
 
 impl CopilotAgent {
+    pub fn clear_cooldowns(&self) -> Result<(), String> {
+        clear_model_cooldowns(&self.cooldowns)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn from_env(
         capturer: Arc<Mutex<ScreenCapturer>>,
         kill_switch: KillSwitch,
@@ -324,6 +337,7 @@ impl CopilotAgent {
         emit(AgentEvent::Done);
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool<F>(
         &self,
         call: AgentToolCall,
@@ -1113,7 +1127,7 @@ impl CopilotAgent {
                     reason: format!("rate limited (429): {body}"),
                 }),
                 404 => Err(BrainCallError::SwitchModel {
-                    cooldown_secs: 3600,
+                    cooldown_secs: 600,
                     reason: format!("model unavailable (404): {body}"),
                 }),
                 _ => Err(BrainCallError::SwitchModel {
@@ -1283,11 +1297,26 @@ fn build_system_prompt(mode: AgentMode) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{copilot_compatible_messages, screen_vision_error};
+    use super::{clear_model_cooldowns, copilot_compatible_messages, screen_vision_error};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use image::{DynamicImage, ImageFormat};
     use serde_json::json;
+    use std::collections::HashMap;
     use std::io::Cursor;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    #[test]
+    fn model_cooldowns_can_be_cleared() {
+        let cooldowns = Arc::new(Mutex::new(HashMap::from([(
+            "model".to_string(),
+            Instant::now(),
+        )])));
+
+        clear_model_cooldowns(&cooldowns).unwrap();
+
+        assert!(cooldowns.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn copilot_messages_keep_text_and_convert_jpeg_images_to_png() {

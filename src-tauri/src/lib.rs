@@ -53,15 +53,19 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let approvals_for_ks = approvals_for_setup.clone();
-            ks_for_setup.spawn_listener(move |reason| {
-                if matches!(
-                    reason,
-                    os_engine::KillReason::DoubleEsc | os_engine::KillReason::HumanMouseOverride
-                ) {
-                    approvals_for_ks.cancel_all();
-                }
-                let _ = handle.emit("airnxy://killswitch", reason);
-            });
+            ks_for_setup
+                .spawn_listener(move |reason| {
+                    if matches!(
+                        reason,
+                        os_engine::KillReason::DoubleEsc
+                            | os_engine::KillReason::HumanMouseOverride
+                            | os_engine::KillReason::ListenerDied
+                    ) {
+                        approvals_for_ks.cancel_all();
+                    }
+                    let _ = handle.emit("airnxy://killswitch", reason);
+                })
+                .map_err(std::io::Error::other)?;
 
             // 1. Configure fullscreen click-through desktop overlay on the primary monitor
             if let Some(overlay) = app.get_webview_window("overlay") {
@@ -77,16 +81,16 @@ pub fn run() {
             }
 
             // 2. Position the floating Skydive pill neatly at the top-center of the monitor
-            if let Some(hud) = app.get_webview_window("hud") {
-                if let Ok(Some(monitor)) = hud.primary_monitor() {
-                    let mon_pos = *monitor.position();
-                    let mon_size = *monitor.size();
-                    let scale = monitor.scale_factor();
-                    let hud_width_px = (660.0 * scale) as i32;
-                    let x = mon_pos.x + (mon_size.width as i32 - hud_width_px) / 2;
-                    let y = mon_pos.y + (16.0 * scale) as i32;
-                    let _ = hud.set_position(PhysicalPosition::new(x, y));
-                }
+            if let Some(hud) = app.get_webview_window("hud")
+                && let Ok(Some(monitor)) = hud.primary_monitor()
+            {
+                let mon_pos = *monitor.position();
+                let mon_size = *monitor.size();
+                let scale = monitor.scale_factor();
+                let hud_width_px = (660.0 * scale) as i32;
+                let x = mon_pos.x + (mon_size.width as i32 - hud_width_px) / 2;
+                let y = mon_pos.y + (16.0 * scale) as i32;
+                let _ = hud.set_position(PhysicalPosition::new(x, y));
             }
 
             // 3. Register global Ctrl+Space toggle (fallback to Ctrl+Shift+Space if taken)
@@ -123,6 +127,7 @@ pub fn run() {
             commands::copilot_list_models,
             commands::copilot_set_model,
             commands::copilot_logout,
+            commands::reset_model_cooldowns,
             commands::resolve_approval,
         ])
         .run(tauri::generate_context!())

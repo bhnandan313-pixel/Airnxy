@@ -13,3 +13,4 @@ serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 uiautomation = { version = "0.26", features = ["pattern", "control"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Com"] }

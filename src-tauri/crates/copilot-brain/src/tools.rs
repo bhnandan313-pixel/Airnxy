@@ -2,19 +2,14 @@ use os_engine::ClickButton;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentMode {
     /// Draws arrows, circles, and notes on the overlay; OS actions are blocked.
+    #[default]
     Guide,
     /// Full autonomous mouse & keyboard control (gated by 2-Tier Safeguards).
     Act,
-}
-
-impl Default for AgentMode {
-    fn default() -> Self {
-        Self::Guide
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

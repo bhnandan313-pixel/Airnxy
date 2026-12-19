@@ -1,7 +1,7 @@
 use crate::overlay::{OverlayEvent, OverlayShape, OverlayTheme, new_shape_id};
 use copilot_brain::{
     AgentMode, AgentProviderMode, ApprovalBroker, CopilotAgent, CopilotModel, CopilotStatus,
-    DeviceCodeResponse, GitHubCopilotAuth, ModelCooldowns,
+    DeviceCodeResponse, GitHubCopilotAuth, ModelCooldowns, clear_model_cooldowns,
 };
 use os_engine::{Actuator, CaptureMeta, KillReason, KillSwitch, MouseSpeed, ScreenCapturer};
 use serde::Serialize;
@@ -162,6 +162,14 @@ pub struct OsEngineState {
     pub copilot_auth: Result<Arc<GitHubCopilotAuth>, String>,
 }
 
+fn clear_all_model_cooldowns(state: &OsEngineState) -> Result<(), String> {
+    clear_model_cooldowns(&state.brain_cooldowns)?;
+    if let Ok(vision_router) = &state.vision_router {
+        vision_router.clear_cooldowns()?;
+    }
+    Ok(())
+}
+
 struct AgentRunGuard(Arc<AtomicBool>);
 
 impl Drop for AgentRunGuard {
@@ -266,12 +274,14 @@ pub async fn vision_save_api_key(
     state: State<'_, OsEngineState>,
     api_key: String,
 ) -> Result<Vec<VisionModel>, String> {
-    state
+    let models = state
         .vision_router
         .as_ref()
         .map_err(Clone::clone)?
         .save_api_key(api_key)
-        .await
+        .await?;
+    clear_all_model_cooldowns(&state)?;
+    Ok(models)
 }
 
 #[tauri::command]
@@ -283,7 +293,8 @@ pub fn vision_select_model(
         .vision_router
         .as_ref()
         .map_err(Clone::clone)?
-        .select_model(model_id)
+        .select_model(model_id)?;
+    clear_all_model_cooldowns(&state)
 }
 
 #[tauri::command]
@@ -310,12 +321,14 @@ pub async fn copilot_complete_login(
     initial_interval_secs: u64,
     expires_in_secs: u64,
 ) -> Result<CopilotStatus, String> {
-    state
+    let status = state
         .copilot_auth
         .as_ref()
         .map_err(Clone::clone)?
         .poll_until_authorized(&device_code, initial_interval_secs, expires_in_secs)
-        .await
+        .await?;
+    clear_all_model_cooldowns(&state)?;
+    Ok(status)
 }
 
 #[tauri::command]
@@ -336,7 +349,13 @@ pub fn copilot_set_model(state: State<'_, OsEngineState>, model_id: String) -> R
         .copilot_auth
         .as_ref()
         .map_err(Clone::clone)?
-        .set_selected_model(model_id)
+        .set_selected_model(model_id)?;
+    clear_all_model_cooldowns(&state)
+}
+
+#[tauri::command]
+pub fn reset_model_cooldowns(state: State<'_, OsEngineState>) -> Result<(), String> {
+    clear_all_model_cooldowns(&state)
 }
 
 #[tauri::command]
@@ -458,20 +477,20 @@ pub async fn locate_ui_element(
         .await?;
 
     // 3. Optionally point to the top match directly on the transparent overlay
-    if draw_overlay.unwrap_or(true) {
-        if let Some(hit) = result.elements.first() {
-            let _ = app.emit(
-                "airnxy://vision-callout",
-                VisionCalloutPayload {
-                    label: hit.label.clone(),
-                    norm_x: hit.norm_x,
-                    norm_y: hit.norm_y,
-                    screen_x: hit.screen_x,
-                    screen_y: hit.screen_y,
-                    active_app: result.active_app.clone(),
-                },
-            );
-        }
+    if draw_overlay.unwrap_or(true)
+        && let Some(hit) = result.elements.first()
+    {
+        let _ = app.emit(
+            "airnxy://vision-callout",
+            VisionCalloutPayload {
+                label: hit.label.clone(),
+                norm_x: hit.norm_x,
+                norm_y: hit.norm_y,
+                screen_x: hit.screen_x,
+                screen_y: hit.screen_y,
+                active_app: result.active_app.clone(),
+            },
+        );
     }
 
     Ok(result)

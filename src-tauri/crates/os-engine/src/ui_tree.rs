@@ -91,13 +91,52 @@ mod win_impl {
     const MAX_DEPTH: usize = 14;
     const MAX_ELEMENTS: usize = 160;
 
+    struct ComGuard {
+        should_uninitialize: bool,
+    }
+
+    impl ComGuard {
+        fn new() -> Result<Self, String> {
+            use windows_sys::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+
+            const S_OK: i32 = 0;
+            const S_FALSE: i32 = 1;
+            const RPC_E_CHANGED_MODE: i32 = -2_147_417_850;
+
+            let result =
+                unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED as u32) };
+            match result {
+                S_OK | S_FALSE => Ok(Self {
+                    should_uninitialize: true,
+                }),
+                RPC_E_CHANGED_MODE => Ok(Self {
+                    should_uninitialize: false,
+                }),
+                error => Err(format!(
+                    "CoInitializeEx failed with HRESULT: 0x{:08X}",
+                    error as u32
+                )),
+            }
+        }
+    }
+
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.should_uninitialize {
+                use windows_sys::Win32::System::Com::CoUninitialize;
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
     pub fn capture_ui_tree(
         screen_width: u32,
         screen_height: u32,
         window_title_filter: Option<&str>,
     ) -> Result<UiSnapshot, String> {
+        let _com = ComGuard::new()?;
         let automation =
-            UIAutomation::new().map_err(|error| format!("UIA init failed: {error}"))?;
+            UIAutomation::new_direct().map_err(|error| format!("UIA init failed: {error}"))?;
         let walker = automation
             .get_control_view_walker()
             .map_err(|error| format!("Failed to create UIA walker: {error}"))?;
@@ -138,12 +177,13 @@ mod win_impl {
     }
 
     pub fn invoke_by_runtime_id(runtime_id: &[i32]) -> Result<bool, String> {
+        let _com = ComGuard::new()?;
         if runtime_id.is_empty() {
             return Ok(false);
         }
 
         let automation =
-            UIAutomation::new().map_err(|error| format!("UIA init failed: {error}"))?;
+            UIAutomation::new_direct().map_err(|error| format!("UIA init failed: {error}"))?;
         let walker = automation
             .get_control_view_walker()
             .map_err(|error| format!("UIA walker failed: {error}"))?;
@@ -179,12 +219,13 @@ mod win_impl {
     }
 
     pub fn set_value_by_runtime_id(runtime_id: &[i32], text: &str) -> Result<bool, String> {
+        let _com = ComGuard::new()?;
         if runtime_id.is_empty() {
             return Ok(false);
         }
 
         let automation =
-            UIAutomation::new().map_err(|error| format!("UIA init failed: {error}"))?;
+            UIAutomation::new_direct().map_err(|error| format!("UIA init failed: {error}"))?;
         let walker = automation
             .get_control_view_walker()
             .map_err(|error| format!("UIA walker failed: {error}"))?;

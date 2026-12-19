@@ -9,6 +9,7 @@ import {
   Eraser,
   GripHorizontal,
   MousePointerClick,
+  RotateCcw,
   Send,
   SlidersHorizontal,
   Sparkles,
@@ -53,6 +54,8 @@ export function HudApp() {
   const [visionApiKey, setVisionApiKey] = useState('');
   const [visionBusy, setVisionBusy] = useState(false);
   const [visionMessage, setVisionMessage] = useState('');
+  const [resettingModelCooldowns, setResettingModelCooldowns] = useState(false);
+  const [modelCooldownMessage, setModelCooldownMessage] = useState('');
   const [theme, setTheme] = useState<OverlayTheme>({
     accent_color: '#22d3ee',
     text_color: '#f8fafc',
@@ -371,6 +374,19 @@ export function HudApp() {
     }
   };
 
+  const handleResetModelCooldowns = async () => {
+    setResettingModelCooldowns(true);
+    setModelCooldownMessage('');
+    try {
+      await invoke('reset_model_cooldowns');
+      setModelCooldownMessage('Model cooldowns cleared. You can retry now.');
+    } catch (error) {
+      setModelCooldownMessage(`Could not reset model cooldowns: ${String(error)}`);
+    } finally {
+      setResettingModelCooldowns(false);
+    }
+  };
+
   return (
     <div className="flex h-full w-full flex-col items-center p-2 select-none">
       {/* Main Floating Skydive Pill */}
@@ -537,6 +553,20 @@ export function HudApp() {
                   ? 'Copilot handles reasoning and screen vision. No OpenRouter requests are made; Copilot must be connected.'
                   : 'Copilot is tried first. OpenRouter vision and reasoning are used only when Copilot fails; fallback models may incur charges.'}
               </p>
+              <div className="mt-2 flex items-center justify-between gap-2">
+                <span role="status" className="text-[10px] text-slate-400">
+                  {modelCooldownMessage}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleResetModelCooldowns}
+                  disabled={resettingModelCooldowns}
+                  className="flex shrink-0 items-center gap-1 rounded border border-slate-700 px-2 py-1 text-slate-300 hover:border-cyan-500/60 hover:text-cyan-300 disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  {resettingModelCooldowns ? 'Resetting…' : 'Reset Models / Retry'}
+                </button>
+              </div>
             </section>
 
             <div className="flex items-center justify-between gap-4">
