@@ -10,3 +10,6 @@ enigo = "0.2"
 rdev = "0.5"
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+uiautomation = { version = "0.26", features = ["pattern", "control"] }

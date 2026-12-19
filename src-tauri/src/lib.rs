@@ -108,6 +108,7 @@ pub fn run() {
             commands::clear_overlay,
             commands::run_guide_demo,
             commands::capture_screen_meta,
+            commands::inspect_ui_tree,
             commands::test_smooth_move,
             commands::emergency_stop,
             commands::locate_ui_element,

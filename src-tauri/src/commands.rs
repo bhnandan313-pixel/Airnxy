@@ -379,6 +379,18 @@ pub async fn capture_screen_meta(state: State<'_, OsEngineState>) -> Result<Capt
 }
 
 #[tauri::command]
+pub async fn inspect_ui_tree(
+    window_title: Option<String>,
+) -> Result<os_engine::UiSnapshot, String> {
+    let (screen_width, screen_height) = os_engine::primary_monitor_size();
+    tauri::async_runtime::spawn_blocking(move || {
+        os_engine::capture_ui_tree(screen_width, screen_height, window_title.as_deref())
+    })
+    .await
+    .map_err(|error| format!("UIA task failed: {error}"))?
+}
+
+#[tauri::command]
 pub async fn test_smooth_move(
     app: AppHandle,
     state: State<'_, OsEngineState>,

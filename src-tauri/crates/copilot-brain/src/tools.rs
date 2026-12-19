@@ -75,6 +75,23 @@ pub enum AgentToolCall {
         #[serde(default)]
         press_enter: bool,
     },
+    ReadUiTree {
+        #[serde(default)]
+        window_title: Option<String>,
+    },
+    ClickUiElement {
+        element_id: usize,
+        #[serde(default)]
+        double_click: bool,
+        #[serde(default = "default_true")]
+        prefer_semantic: bool,
+    },
+    SetUiText {
+        element_id: usize,
+        text: String,
+        #[serde(default)]
+        press_enter: bool,
+    },
     PressHotkey {
         keys: Vec<String>,
     },
@@ -105,6 +122,9 @@ fn default_circle_radius() -> f32 {
 }
 fn default_click_button() -> ClickButton {
     ClickButton::Left
+}
+fn default_true() -> bool {
+    true
 }
 
 /// Overlay drawing directives pushed to Window 2 (`overlay`).
@@ -185,6 +205,8 @@ impl AgentToolCall {
             self,
             Self::Click { .. }
                 | Self::TypeText { .. }
+                | Self::ClickUiElement { .. }
+                | Self::SetUiText { .. }
                 | Self::PressHotkey { .. }
                 | Self::Scroll { .. }
         )
@@ -199,7 +221,7 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
             "type": "function",
             "function": {
                 "name": "locate_on_screen",
-                "description": "Captures the live screen and uses the Vision Grounding pipeline to find exact normalized [0..1000] coordinates for a UI button, icon, menu, or text field. Always call this before clicking or drawing arrows.",
+                "description": "Uses live-screen vision to find exact normalized [0..1000] coordinates for visual targets not exposed by read_ui_tree, such as icons, canvas controls, or game UI.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -287,6 +309,20 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
         }),
     ];
 
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "read_ui_tree",
+            "description": "Reads the active Windows application's interactive UI elements as a compact text map. Call again after navigation or UI changes; element IDs only apply to the latest snapshot.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "window_title": { "type": "string", "description": "Optional case-insensitive window title substring to inspect." }
+                }
+            }
+        }
+    }));
+
     if mode == AgentMode::Act {
         tools.extend([
             json!({
@@ -355,8 +391,84 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "click_ui_element",
+                    "description": "Clicks an element ID from the latest read_ui_tree result, preferring native UI Automation patterns when available.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "element_id": { "type": "integer" },
+                            "double_click": { "type": "boolean" },
+                            "prefer_semantic": { "type": "boolean", "description": "Try UI Automation Invoke/Toggle/Select before a mouse click (default true)." }
+                        },
+                        "required": ["element_id"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "set_ui_text",
+                    "description": "Sets text in an input element from the latest read_ui_tree result, using UI Automation ValuePattern where supported.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "element_id": { "type": "integer" },
+                            "text": { "type": "string" },
+                            "press_enter": { "type": "boolean" }
+                        },
+                        "required": ["element_id", "text"]
+                    }
+                }
+            }),
         ]);
     }
 
     tools
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{tool_definitions, AgentMode, AgentToolCall};
+    use serde_json::Value;
+
+    fn has_tool(tools: &[Value], name: &str) -> bool {
+        tools.iter().any(|tool| {
+            tool["function"]["name"]
+                .as_str()
+                .is_some_and(|tool_name| tool_name == name)
+        })
+    }
+
+    #[test]
+    fn ui_tree_is_available_in_both_modes_but_actions_only_in_act_mode() {
+        let guide_tools = tool_definitions(AgentMode::Guide);
+        assert!(has_tool(&guide_tools, "read_ui_tree"));
+        assert!(!has_tool(&guide_tools, "click_ui_element"));
+        assert!(!has_tool(&guide_tools, "set_ui_text"));
+
+        let act_tools = tool_definitions(AgentMode::Act);
+        assert!(has_tool(&act_tools, "read_ui_tree"));
+        assert!(has_tool(&act_tools, "click_ui_element"));
+        assert!(has_tool(&act_tools, "set_ui_text"));
+    }
+
+    #[test]
+    fn ui_actions_are_desktop_actions_and_semantic_click_defaults_true() {
+        let click = AgentToolCall::parse("click_ui_element", r#"{"element_id":1}"#).unwrap();
+        assert!(click.is_desktop_action());
+        assert!(matches!(
+            click,
+            AgentToolCall::ClickUiElement {
+                prefer_semantic: true,
+                ..
+            }
+        ));
+
+        let set_text =
+            AgentToolCall::parse("set_ui_text", r#"{"element_id":1,"text":"hello"}"#).unwrap();
+        assert!(set_text.is_desktop_action());
+    }
 }

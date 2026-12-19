@@ -263,6 +263,29 @@ mod tests {
     }
 
     #[test]
+    fn guide_mode_blocks_uia_desktop_actions() {
+        let click = AgentToolCall::ClickUiElement {
+            element_id: 1,
+            double_click: false,
+            prefer_semantic: true,
+        };
+        let set_text = AgentToolCall::SetUiText {
+            element_id: 1,
+            text: "hello".to_string(),
+            press_enter: false,
+        };
+
+        assert!(matches!(
+            evaluate_action(&click, AgentMode::Guide, "Example"),
+            SafeguardVerdict::Block(_)
+        ));
+        assert!(matches!(
+            evaluate_action(&set_text, AgentMode::Guide, "Example"),
+            SafeguardVerdict::Block(_)
+        ));
+    }
+
+    #[test]
     fn act_mode_requires_approval_for_destructive_clicks() {
         assert!(matches!(
             evaluate_action(&click("Delete file"), AgentMode::Act, "Explorer"),
