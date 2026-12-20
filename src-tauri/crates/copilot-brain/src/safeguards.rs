@@ -195,6 +195,82 @@ pub fn evaluate_action(
             SafeguardVerdict::Allow
         }
 
+        AgentToolCall::BrowserOpen { url } => {
+            let lower = url.trim().to_lowercase();
+            if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+                return SafeguardVerdict::Block(
+                    "Only http:// and https:// URLs are permitted in browser_open.".to_string(),
+                );
+            }
+            if let Some(domain) = crate::browser_mcp::DEFAULT_BLOCKED_DOMAINS
+                .iter()
+                .find(|&&domain| lower.contains(domain))
+            {
+                return SafeguardVerdict::Block(format!(
+                    "Navigation to sensitive domain '{domain}' is blocked by Airnxy policy."
+                ));
+            }
+            SafeguardVerdict::Allow
+        }
+
+        AgentToolCall::BrowserClick {
+            element_ref,
+            target_label,
+        } => {
+            let label = target_label.as_deref().unwrap_or(element_ref.as_str());
+            let lower = label.to_lowercase();
+            if let Some(hit) = RISKY_CLICK_KEYWORDS
+                .iter()
+                .find(|&&keyword| lower.contains(keyword))
+            {
+                return SafeguardVerdict::RequireApproval(ApprovalRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    action_summary: format!("Browser click {element_ref} (\"{label}\")"),
+                    reason: format!("Matched high-impact browser action ('{hit}')."),
+                    risk_level: "high".to_string(),
+                    norm_x: None,
+                    norm_y: None,
+                });
+            }
+            SafeguardVerdict::Allow
+        }
+
+        AgentToolCall::BrowserFill {
+            element_ref,
+            value,
+            target_label,
+        } => {
+            let lower = value.to_lowercase();
+            if let Some(pattern) = RISKY_TEXT_PATTERNS
+                .iter()
+                .find(|&&pattern| lower.contains(pattern))
+            {
+                return SafeguardVerdict::RequireApproval(ApprovalRequest {
+                    request_id: Uuid::new_v4().to_string(),
+                    action_summary: format!(
+                        "Fill {element_ref} ({})",
+                        target_label.as_deref().unwrap_or("input")
+                    ),
+                    reason: format!("Input contains sensitive/destructive pattern ('{pattern}')."),
+                    risk_level: "high".to_string(),
+                    norm_x: None,
+                    norm_y: None,
+                });
+            }
+            SafeguardVerdict::Allow
+        }
+
+        AgentToolCall::BrowserAuthLogin { profile } => {
+            SafeguardVerdict::RequireApproval(ApprovalRequest {
+                request_id: Uuid::new_v4().to_string(),
+                action_summary: format!("Inject saved Auth Vault login for profile \"{profile}\""),
+                reason: "Credential injection requires explicit human approval.".to_string(),
+                risk_level: "critical".to_string(),
+                norm_x: None,
+                norm_y: None,
+            })
+        }
+
         _ => SafeguardVerdict::Allow,
     }
 }

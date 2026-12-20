@@ -137,12 +137,12 @@ pub fn project_dom_rect_to_overlay(
         return None;
     }
 
-    let normalized_x =
-        ((physical_x - monitor_origin.0 as f32) / monitor_size.0.max(1) as f32 * 1000.0)
-            .clamp(0.0, 1000.0);
-    let normalized_y =
-        ((physical_y - monitor_origin.1 as f32) / monitor_size.1.max(1) as f32 * 1000.0)
-            .clamp(0.0, 1000.0);
+    let normalized_x = ((physical_x - monitor_origin.0 as f32) / monitor_size.0.max(1) as f32
+        * 1000.0)
+        .clamp(0.0, 1000.0);
+    let normalized_y = ((physical_y - monitor_origin.1 as f32) / monitor_size.1.max(1) as f32
+        * 1000.0)
+        .clamp(0.0, 1000.0);
     Some((normalized_x, normalized_y))
 }
 
@@ -165,7 +165,11 @@ pub fn extract_pending_confirmation(result: &Value) -> Option<PendingBrowserConf
     let confirmation_id = structured
         .get("confirmation_id")
         .or_else(|| structured.get("confirmationId"))
-        .or_else(|| structured.get("pending_confirmation").and_then(|p| p.get("id")))
+        .or_else(|| {
+            structured
+                .get("pending_confirmation")
+                .and_then(|p| p.get("id"))
+        })
         .and_then(Value::as_str)?;
     let summary = structured
         .get("action")
@@ -389,7 +393,10 @@ impl BrowserMcpClient {
         if let Some(url) = arguments.get("url").and_then(Value::as_str) {
             let lower = url.trim().to_lowercase();
             if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-                return Err(format!("Blocked non-HTTP URL scheme in {tool}: {}", url.trim()));
+                return Err(format!(
+                    "Blocked non-HTTP URL scheme in {tool}: {}",
+                    url.trim()
+                ));
             }
             if let Some(blocked) = self
                 .config
@@ -404,10 +411,10 @@ impl BrowserMcpClient {
         }
 
         for key in ["selector", "ref", "profile", "name"] {
-            if let Some(value) = arguments.get(key).and_then(Value::as_str)
-                && value.trim_start().starts_with("--")
-            {
-                return Err(format!("Blocked CLI flag injection in '{key}' argument"));
+            if let Some(value) = arguments.get(key).and_then(Value::as_str) {
+                if value.trim_start().starts_with("--") {
+                    return Err(format!("Blocked CLI flag injection in '{key}' argument"));
+                }
             }
         }
         Ok(())

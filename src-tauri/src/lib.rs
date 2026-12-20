@@ -139,6 +139,14 @@ pub fn run() {
             commands::reset_model_cooldowns,
             commands::resolve_approval,
         ])
+        .on_window_event(|app, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                let browser_mcp = Arc::clone(&app.state::<commands::OsEngineState>().browser_mcp);
+                tauri::async_runtime::spawn(async move {
+                    browser_mcp.shutdown().await;
+                });
+            }
+        })
         .run(tauri::generate_context!())
         .expect("error while running Skydive application");
 }

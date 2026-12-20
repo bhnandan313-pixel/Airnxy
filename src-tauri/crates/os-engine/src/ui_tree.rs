@@ -57,6 +57,13 @@ impl UiSnapshot {
         }
     }
 
+    pub fn browser_viewport_bounds(&self) -> Option<[i32; 4]> {
+        self.elements
+            .iter()
+            .find(|element| element.role.eq_ignore_ascii_case("Document"))
+            .map(|element| element.bounds)
+    }
+
     pub fn to_llm_text(&self) -> String {
         let mut out = format!(
             "ACTIVE WINDOW: \"{}\" (screen {}x{})\nINTERACTIVE ELEMENTS ({}):\n",

@@ -93,6 +93,7 @@ pub enum AgentToolCall {
         target_label: Option<String>,
     },
     BrowserAuthLogin {
+        #[serde(alias = "profile_name")]
         profile: String,
     },
     BrowserClickRef {
@@ -103,9 +104,6 @@ pub enum AgentToolCall {
         selector: String,
         value: String,
         target_label: String,
-    },
-    BrowserAuthLoginLegacy {
-        profile_name: String,
     },
     ClickUiElement {
         element_id: usize,
@@ -251,7 +249,6 @@ impl AgentToolCall {
                 | Self::BrowserAuthLogin { .. }
                 | Self::BrowserClickRef { .. }
                 | Self::BrowserFillRef { .. }
-                | Self::BrowserAuthLoginLegacy { .. }
         )
     }
 }
@@ -397,6 +394,51 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
             json!({
                 "type": "function",
                 "function": {
+                    "name": "browser_click",
+                    "description": "Clicks an interactive browser element reference such as @e1.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "element_ref": { "type": "string" },
+                            "target_label": { "type": "string", "description": "Accessible name of the target." }
+                        },
+                        "required": ["element_ref"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "browser_fill",
+                    "description": "Fills an interactive browser input reference.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "element_ref": { "type": "string" },
+                            "value": { "type": "string" },
+                            "target_label": { "type": "string", "description": "Accessible name of the target." }
+                        },
+                        "required": ["element_ref", "value"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "browser_auth_login",
+                    "description": "Uses a named local saved-credential profile on the current login page. Credentials are never returned to the model.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "profile": { "type": "string", "description": "Saved agent-browser auth profile name." }
+                        },
+                        "required": ["profile"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
                     "name": "browser_click_ref",
                     "description": "Clicks an interactive browser element reference such as @e1.",
                     "parameters": {
@@ -422,20 +464,6 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
                             "target_label": { "type": "string", "description": "Accessible name of the target." }
                         },
                         "required": ["selector", "value", "target_label"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "browser_auth_login",
-                    "description": "Fills credentials from the named local agent-browser auth profile on the current login page. Credentials are not returned to the model and navigation is disabled.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "profile_name": { "type": "string", "description": "Name used with `agent-browser auth save`." }
-                        },
-                        "required": ["profile_name"]
                     }
                 }
             }),

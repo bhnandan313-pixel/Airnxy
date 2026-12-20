@@ -1,4 +1,4 @@
-use crate::browser_mcp::BrowserMcpClient;
+use crate::browser_mcp::{is_tab_gone_error, BrowserMcpClient};
 use crate::github_auth::GitHubCopilotAuth;
 use crate::safeguards::{evaluate_action, ApprovalBroker, SafeguardVerdict};
 use crate::tools::{tool_definitions, AgentEvent, AgentMode, AgentToolCall, OverlayCommand};
@@ -181,12 +181,16 @@ impl CopilotAgent {
             message: format!("Planning in {:?} mode...", mode),
         });
 
-        let (mut orig_w, mut orig_h) = os_engine::primary_monitor_size();
-        let initial_snapshot =
-            tokio::task::spawn_blocking(move || os_engine::capture_ui_tree(orig_w, orig_h, None))
-                .await
-                .map_err(|error| format!("UIA task join error: {error}"))
-                .and_then(|result| result);
+        let ((_mon_x, _mon_y), (screen_width, screen_height)) =
+            os_engine::primary_monitor_geometry();
+        let mut orig_w = screen_width;
+        let mut orig_h = screen_height;
+        let initial_snapshot = tokio::task::spawn_blocking(move || {
+            os_engine::capture_ui_tree(screen_width, screen_height, None)
+        })
+        .await
+        .map_err(|error| format!("UIA task join error: {error}"))
+        .and_then(|result| result);
         let (mut latest_snapshot, initial_ui_error) = match initial_snapshot {
             Ok(snapshot) => (Some(snapshot), None),
             Err(error) => {
@@ -212,32 +216,49 @@ impl CopilotAgent {
                 None => "(UI tree unavailable; use read_ui_tree or vision if needed.)".to_string(),
             });
         let mut browser_route = false;
-        if latest_snapshot
+        let route = latest_snapshot
             .as_ref()
-            .is_some_and(|snapshot| snapshot.recommended_route() == PerceptionRoute::BrowserCdp)
-        {
-            emit(AgentEvent::Status {
-                stage: "perception".to_string(),
-                message: "Connecting to browser accessibility tree...".to_string(),
-            });
-            match self
-                .browser_mcp
-                .snapshot_interactive(false)
-                .await
-                .and_then(|response| mcp_result_text(&response))
-            {
-                Ok(snapshot_text) => {
-                    browser_route = true;
-                    ui_context = format!("ACTIVE BROWSER INTERACTIVE TREE:\n{snapshot_text}");
-                }
-                Err(error) => {
-                    emit(AgentEvent::Status {
-                        stage: "fallback".to_string(),
-                        message: format!(
-                            "Browser CDP unavailable ({error}); continuing with native UI Automation and vision."
-                        ),
+            .map(UiSnapshot::recommended_route)
+            .unwrap_or(PerceptionRoute::VisionFallback);
+        if route == PerceptionRoute::BrowserCdp {
+            if self.browser_mcp.is_ready().await {
+                let emit_hint = emit.clone();
+                let hint_task = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    emit_hint(AgentEvent::Status {
+                        stage: "browser_connect".to_string(),
+                        message: "Waiting for Chrome Remote Debugging approval...".to_string(),
                     });
+                });
+                match self
+                    .browser_mcp
+                    .snapshot_interactive(false)
+                    .await
+                    .and_then(|response| mcp_result_text(&response))
+                {
+                    Ok(snapshot_text) => {
+                        hint_task.abort();
+                        browser_route = true;
+                        ui_context = format!(
+                            "ACTIVE BROWSER WINDOW: \"{last_active_app}\" (CDP pinned tab)\nBROWSER A11Y SNAPSHOT:\n{snapshot_text}"
+                        );
+                    }
+                    Err(error) => {
+                        hint_task.abort();
+                        emit(AgentEvent::Status {
+                            stage: "fallback".to_string(),
+                            message: format!(
+                                "Browser CDP unavailable ({error}); using Native UIA."
+                            ),
+                        });
+                    }
                 }
+            } else {
+                emit(AgentEvent::Status {
+                    stage: "fallback".to_string(),
+                    message: "Chrome CDP inactive (enable chrome://inspect/#remote-debugging); using Native UIA."
+                        .to_string(),
+                });
             }
         }
 
@@ -413,6 +434,20 @@ impl CopilotAgent {
     {
         // --- 2-Tier Safeguard Check ---
         let audit_call = match &call {
+            AgentToolCall::BrowserClick {
+                element_ref,
+                target_label,
+            } => Some(AgentToolCall::Click {
+                x: 0.0,
+                y: 0.0,
+                button: ClickButton::Left,
+                double_click: false,
+                target_label: target_label.clone().or_else(|| Some(element_ref.clone())),
+            }),
+            AgentToolCall::BrowserFill { value, .. } => Some(AgentToolCall::TypeText {
+                text: value.clone(),
+                press_enter: false,
+            }),
             AgentToolCall::BrowserClickRef { target_label, .. } => Some(AgentToolCall::Click {
                 x: 0.0,
                 y: 0.0,
@@ -427,6 +462,11 @@ impl CopilotAgent {
             _ => None,
         };
         let browser_position = match &call {
+            AgentToolCall::BrowserClick { element_ref, .. }
+            | AgentToolCall::BrowserFill { element_ref, .. } => {
+                self.browser_ref_position(element_ref, latest_snapshot.as_ref())
+                    .await
+            }
             AgentToolCall::BrowserClickRef { selector, .. }
             | AgentToolCall::BrowserFillRef { selector, .. } => {
                 self.browser_ref_position(selector, latest_snapshot.as_ref())
@@ -518,11 +558,33 @@ impl CopilotAgent {
                     .and_then(|response| mcp_result_text(&response))
                 {
                     Ok(tree) => json!({ "ok": true, "snapshot": tree }).to_string(),
+                    Err(error) if is_tab_gone_error(&error) && mode == AgentMode::Guide => {
+                        self.browser_mcp.shutdown().await;
+                        match self
+                            .browser_mcp
+                            .snapshot_interactive(false)
+                            .await
+                            .and_then(|response| mcp_result_text(&response))
+                        {
+                            Ok(tree) => json!({ "ok": true, "snapshot": tree }).to_string(),
+                            Err(retry_error) => {
+                                json!({ "ok": false, "error": retry_error }).to_string()
+                            }
+                        }
+                    }
+                    Err(error) if is_tab_gone_error(&error) && mode == AgentMode::Act => {
+                        json!({
+                            "ok": false,
+                            "error": "Browser tab is gone or closed. Refresh browser_snapshot before clicking stale element refs."
+                        })
+                        .to_string()
+                    }
                     Err(error) => json!({ "ok": false, "error": error }).to_string(),
                 }
             }
 
             AgentToolCall::BrowserOpen { url } => {
+                emit(AgentEvent::Overlay(OverlayCommand::Clear));
                 emit(AgentEvent::Status {
                     stage: "acting".to_string(),
                     message: "Opening requested URL in the browser...".to_string(),
@@ -539,6 +601,114 @@ impl CopilotAgent {
                         .await
                     }
                     Err(error) => json!({ "ok": false, "error": error }).to_string(),
+                }
+            }
+
+            AgentToolCall::BrowserClick {
+                element_ref,
+                target_label,
+            } => {
+                if let Some((norm_x, norm_y)) = browser_position {
+                    emit(AgentEvent::Overlay(OverlayCommand::RefBadge {
+                        id: format!("ref_{}", Uuid::new_v4().simple()),
+                        norm_x,
+                        norm_y,
+                        ref_id: element_ref.clone(),
+                        label: target_label.clone().unwrap_or_else(|| element_ref.clone()),
+                        color: "#38BDF8".to_string(),
+                    }));
+                }
+                match self.browser_mcp.click_ref(&element_ref).await {
+                    Ok(response) => {
+                        self.complete_browser_action(
+                            response,
+                            &element_ref,
+                            "Browser click",
+                            browser_position,
+                            emit,
+                        )
+                        .await
+                    }
+                    Err(error) if is_tab_gone_error(&error) => json!({
+                        "ok": false,
+                        "error": "Browser tab is gone or closed. Refresh browser_snapshot before retrying."
+                    })
+                    .to_string(),
+                    Err(error) => json!({ "ok": false, "error": error }).to_string(),
+                }
+            }
+
+            AgentToolCall::BrowserFill {
+                element_ref,
+                value,
+                target_label,
+            } => {
+                if let Some((norm_x, norm_y)) = browser_position {
+                    emit(AgentEvent::Overlay(OverlayCommand::RefBadge {
+                        id: format!("ref_{}", Uuid::new_v4().simple()),
+                        norm_x,
+                        norm_y,
+                        ref_id: element_ref.clone(),
+                        label: target_label
+                            .clone()
+                            .unwrap_or_else(|| "Browser input".to_string()),
+                        color: "#38BDF8".to_string(),
+                    }));
+                }
+                match self.browser_mcp.fill_ref(&element_ref, &value).await {
+                    Ok(response) => {
+                        self.complete_browser_action(
+                            response,
+                            &element_ref,
+                            "Browser fill",
+                            browser_position,
+                            emit,
+                        )
+                        .await
+                    }
+                    Err(error) if is_tab_gone_error(&error) => json!({
+                        "ok": false,
+                        "error": "Browser tab is gone or closed. Refresh browser_snapshot before retrying."
+                    })
+                    .to_string(),
+                    Err(error) => json!({ "ok": false, "error": error }).to_string(),
+                }
+            }
+
+            AgentToolCall::BrowserAuthLogin { profile } => {
+                match self.browser_mcp.auth_login(&profile).await {
+                    Ok(response) => {
+                        let outcome = self
+                            .complete_browser_action(
+                                response,
+                                "saved login profile",
+                                "Use saved credentials",
+                                None,
+                                emit,
+                            )
+                            .await;
+                        if serde_json::from_str::<Value>(&outcome)
+                            .ok()
+                            .and_then(|value| value.get("ok").and_then(Value::as_bool))
+                            == Some(true)
+                        {
+                            json!({ "ok": true, "credentials_exposed": false }).to_string()
+                        } else {
+                            json!({
+                                "ok": false,
+                                "error": "Saved credentials could not be applied to this page."
+                            })
+                            .to_string()
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("[copilot-brain] browser auth login failed: {error}");
+                        json!({
+                            "ok": false,
+                            "error": "Saved credentials could not be applied to this page."
+                        })
+                        .to_string()
+                    }
                 }
             }
 
@@ -606,47 +776,6 @@ impl CopilotAgent {
                         .await
                     }
                     Err(error) => json!({ "ok": false, "error": error }).to_string(),
-                }
-            }
-
-            AgentToolCall::BrowserAuthLogin { profile_name } => {
-                emit(AgentEvent::Status {
-                    stage: "acting".to_string(),
-                    message: "Filling saved credentials in the current login page...".to_string(),
-                });
-                match self.browser_mcp.auth_login(&profile_name).await {
-                    Ok(response) => {
-                        let outcome = self
-                            .complete_browser_action(
-                                response,
-                                "saved login profile",
-                                "Use saved credentials",
-                                None,
-                                emit,
-                            )
-                            .await;
-                        if serde_json::from_str::<Value>(&outcome)
-                            .ok()
-                            .and_then(|value| value.get("ok").and_then(Value::as_bool))
-                            == Some(true)
-                        {
-                            json!({ "ok": true, "credentials_exposed": false }).to_string()
-                        } else {
-                            json!({
-                                "ok": false,
-                                "error": "Saved credentials could not be applied to this page."
-                            })
-                            .to_string()
-                        }
-                    }
-                    Err(error) => {
-                        eprintln!("[copilot-brain] browser auth login failed: {error}");
-                        json!({
-                            "ok": false,
-                            "error": "Saved credentials could not be applied to this page."
-                        })
-                        .to_string()
-                    }
                 }
             }
 
@@ -1107,66 +1236,30 @@ impl CopilotAgent {
         snapshot: Option<&UiSnapshot>,
     ) -> Option<(f32, f32)> {
         let snapshot = snapshot?;
-        let Some(document) = snapshot
+        let viewport = snapshot.browser_viewport_bounds().or_else(|| {
+            snapshot
+                .elements
+                .iter()
+                .find(|node| node.role.eq_ignore_ascii_case("Document"))
+                .map(|node| node.bounds)
+        })?;
+        if snapshot
             .elements
             .iter()
-            .find(|node| node.role.eq_ignore_ascii_case("Document"))
-        else {
+            .all(|node| !node.role.eq_ignore_ascii_case("Document"))
+        {
             eprintln!(
                 "[copilot-brain] Browser document bounds are unavailable for overlay projection."
             );
             return None;
-        };
-        let box_response = match self.browser_mcp.box_ref(element_ref).await {
-            Ok(response) => response,
-            Err(error) => {
-                eprintln!("[copilot-brain] Browser element bounds unavailable: {error}");
-                return None;
-            }
-        };
-        let box_payload = mcp_payload(&box_response);
-        let Some(rect) = find_rect(&box_payload) else {
-            eprintln!("[copilot-brain] Browser element bounds response has an unsupported shape.");
-            return None;
-        };
-        let dpr = match find_number(
-            &box_payload,
-            &["devicePixelRatio", "device_pixel_ratio", "dpr"],
-        ) {
-            Some(dpr) => dpr,
-            None => {
-                let response = match self.browser_mcp.device_pixel_ratio().await {
-                    Ok(response) => response,
-                    Err(error) => {
-                        eprintln!(
-                            "[copilot-brain] Browser device pixel ratio unavailable: {error}"
-                        );
-                        return None;
-                    }
-                };
-                let payload = mcp_payload(&response);
-                let Some(dpr) = payload.as_f64().or_else(|| {
-                    payload
-                        .as_str()
-                        .and_then(|value| value.trim().parse::<f64>().ok())
-                        .or_else(|| find_number(&payload, &["result"]))
-                        .or_else(|| {
-                            find_string(&payload, &["result"])
-                                .and_then(|value| value.parse::<f64>().ok())
-                        })
-                }) else {
-                    eprintln!("[copilot-brain] Browser device pixel ratio response is invalid.");
-                    return None;
-                };
-                dpr
-            }
-        };
-        let position = project_browser_rect(
-            rect,
-            dpr,
-            document.bounds,
-            snapshot.screen_width,
-            snapshot.screen_height,
+        }
+        let dom_box = self.browser_mcp.get_element_box(element_ref).await?;
+        let (monitor_origin, monitor_size) = os_engine::primary_monitor_geometry();
+        let position = crate::browser_mcp::project_dom_rect_to_overlay(
+            viewport,
+            dom_box,
+            monitor_origin,
+            monitor_size,
         );
         if position.is_none() {
             eprintln!(
@@ -1702,73 +1795,6 @@ fn find_bool(value: &Value, keys: &[&str]) -> Option<bool> {
     }
 }
 
-fn find_number(value: &Value, keys: &[&str]) -> Option<f64> {
-    match value {
-        Value::Object(object) => {
-            for key in keys {
-                if let Some(number) = object.get(*key).and_then(Value::as_f64) {
-                    return Some(number);
-                }
-            }
-            object.values().find_map(|value| find_number(value, keys))
-        }
-        Value::Array(values) => values.iter().find_map(|value| find_number(value, keys)),
-        _ => None,
-    }
-}
-
-fn find_rect(value: &Value) -> Option<[f64; 4]> {
-    if let Some(object) = value.as_object() {
-        let x = object.get("x").and_then(Value::as_f64);
-        let y = object.get("y").and_then(Value::as_f64);
-        let width = object
-            .get("width")
-            .or_else(|| object.get("w"))
-            .and_then(Value::as_f64);
-        let height = object
-            .get("height")
-            .or_else(|| object.get("h"))
-            .and_then(Value::as_f64);
-        if let (Some(x), Some(y), Some(width), Some(height)) = (x, y, width, height) {
-            return Some([x, y, width, height]);
-        }
-        for key in ["rect", "boundingBox", "bounding_box", "bbox", "box"] {
-            if let Some(rect) = object.get(key).and_then(find_rect) {
-                return Some(rect);
-            }
-        }
-        return object.values().find_map(find_rect);
-    }
-    if let Some(values) = value.as_array() {
-        if values.len() == 4 {
-            let numbers: Option<Vec<f64>> = values.iter().map(Value::as_f64).collect();
-            if let Some(numbers) = numbers {
-                return Some([numbers[0], numbers[1], numbers[2], numbers[3]]);
-            }
-        }
-        return values.iter().find_map(find_rect);
-    }
-    None
-}
-
-fn project_browser_rect(
-    rect: [f64; 4],
-    dpr: f64,
-    document_bounds: [i32; 4],
-    screen_width: u32,
-    screen_height: u32,
-) -> Option<(f32, f32)> {
-    if !dpr.is_finite() || dpr <= 0.0 || screen_width == 0 || screen_height == 0 {
-        return None;
-    }
-    let screen_x = document_bounds[0] as f64 + (rect[0] + rect[2] * 0.5) * dpr;
-    let screen_y = document_bounds[1] as f64 + (rect[1] + rect[3] * 0.5) * dpr;
-    Some((
-        ((screen_x / screen_width as f64) * 1000.0).clamp(0.0, 1000.0) as f32,
-        ((screen_y / screen_height as f64) * 1000.0).clamp(0.0, 1000.0) as f32,
-    ))
-}
-
 fn is_free_model(model_id: &str) -> bool {
     model_id == "openrouter/free" || model_id.ends_with(":free")
 }
@@ -1890,8 +1916,9 @@ fn build_system_prompt(mode: AgentMode) -> String {
 mod tests {
     use super::{
         clear_model_cooldowns, copilot_compatible_messages, mcp_result_text, pending_confirmation,
-        project_browser_rect, screen_vision_error,
+        screen_vision_error,
     };
+    use crate::browser_mcp::{project_dom_rect_to_overlay, DomBox};
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use image::{DynamicImage, ImageFormat};
     use serde_json::json;
@@ -1954,17 +1981,33 @@ mod tests {
     #[test]
     fn browser_overlay_projection_accounts_for_viewport_scale_and_offsets() {
         assert_eq!(
-            project_browser_rect(
-                [10.0, 20.0, 40.0, 20.0],
-                2.0,
+            project_dom_rect_to_overlay(
                 [100, 200, 900, 700],
-                1000,
-                800
+                DomBox {
+                    x: 10.0,
+                    y: 20.0,
+                    width: 40.0,
+                    height: 20.0,
+                    dpr: 2.0,
+                },
+                (0, 0),
+                (1000, 800),
             ),
             Some((160.0, 325.0))
         );
         assert_eq!(
-            project_browser_rect([0.0, 0.0, 1.0, 1.0], 0.0, [0; 4], 1000, 800),
+            project_dom_rect_to_overlay(
+                [100, 120, 1100, 920],
+                DomBox {
+                    x: 200.0,
+                    y: -200.0,
+                    width: 50.0,
+                    height: 20.0,
+                    dpr: 1.0,
+                },
+                (0, 0),
+                (1920, 1080),
+            ),
             None
         );
     }
