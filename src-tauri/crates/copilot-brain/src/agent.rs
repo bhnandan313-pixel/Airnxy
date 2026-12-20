@@ -440,12 +440,14 @@ impl CopilotAgent {
                         }));
                         continue;
                     }
-                    if self.kill_switch.is_aborted() {
-                        self.browser_mcp.shutdown().await;
+                    if reply.tool_calls.is_empty() {
+                        if self.kill_switch.is_aborted() {
+                            self.browser_mcp.shutdown().await;
+                        }
+                        emit(AgentEvent::AssistantMessage {
+                            text: trimmed.to_string(),
+                        });
                     }
-                    emit(AgentEvent::AssistantMessage {
-                        text: trimmed.to_string(),
-                    });
                 }
             }
 
@@ -802,6 +804,7 @@ impl CopilotAgent {
                             session,
                             last_active_app,
                             route_telemetry,
+                            None,
                             emit,
                         )
                         .await
@@ -843,6 +846,7 @@ impl CopilotAgent {
                         color: "#38BDF8".to_string(),
                     }));
                 }
+                let pre_click_snapshot = session.last_snapshot_text.clone();
                 match self.browser_mcp.click_ref(&element_ref).await {
                     Ok(response) => {
                         self.finish_browser_mutation(
@@ -851,6 +855,7 @@ impl CopilotAgent {
                             session,
                             last_active_app,
                             route_telemetry,
+                            pre_click_snapshot,
                             emit,
                         )
                         .await
@@ -908,6 +913,7 @@ impl CopilotAgent {
                             session,
                             last_active_app,
                             route_telemetry,
+                            None,
                             emit,
                         )
                         .await
@@ -930,6 +936,7 @@ impl CopilotAgent {
                             session,
                             last_active_app,
                             route_telemetry,
+                            None,
                             emit,
                         )
                         .await
@@ -1477,6 +1484,7 @@ impl CopilotAgent {
     }
 
     #[allow(clippy::ptr_arg)]
+    #[allow(clippy::too_many_arguments)]
     async fn finish_browser_mutation<F>(
         &self,
         response: Value,
@@ -1484,6 +1492,7 @@ impl CopilotAgent {
         session: &mut BrowserSessionState,
         last_active_app: &mut String,
         route_telemetry: &mut RouteTelemetry,
+        pre_action_snapshot: Option<String>,
         emit: F,
     ) -> String
     where
@@ -1501,6 +1510,21 @@ impl CopilotAgent {
                         route_telemetry.used_browser = true;
                         route_telemetry.active_ref_count = session.active_ref_count;
                         let status = self.browser_mcp.session_status().await;
+                        let dom_mutated = pre_action_snapshot
+                            .as_deref()
+                            .is_none_or(|before| before != snapshot_text);
+                        if action == "browser_click" && !dom_mutated {
+                            return json!({
+                                "ok": false,
+                                "verified": false,
+                                "action": action,
+                                "error": "Browser click was dispatched, but no DOM or interactive snapshot mutation was observed. The element may be disabled or hidden.",
+                                "active_ref_count": session.active_ref_count,
+                                "browser_status": status,
+                                "snapshot": snapshot_text
+                            })
+                            .to_string();
+                        }
                         emit(AgentEvent::RouteChanged {
                             mode: session.resolved_mode().to_string(),
                             target_app: last_active_app.clone(),
@@ -1509,6 +1533,8 @@ impl CopilotAgent {
                         });
                         json!({
                             "ok": true,
+                            "verified": action == "browser_click" && dom_mutated,
+                            "dom_mutated": dom_mutated,
                             "action": action,
                             "result": action_text,
                             "active_ref_count": session.active_ref_count,

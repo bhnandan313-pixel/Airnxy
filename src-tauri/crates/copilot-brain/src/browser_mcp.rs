@@ -425,8 +425,34 @@ impl BrowserMcpClient {
         self.config.cdp_port
     }
 
+    pub fn resolve_mcp_tool_name(schemas: &Value, candidates: &[&str]) -> Option<String> {
+        let tools = schemas.get("tools")?.as_array()?;
+        candidates.iter().find_map(|candidate| {
+            tools
+                .iter()
+                .any(|tool| tool.get("name").and_then(Value::as_str) == Some(*candidate))
+                .then(|| (*candidate).to_string())
+        })
+    }
+
     pub fn blocked_domains(&self) -> &[String] {
         &self.config.blocked_domains
+    }
+
+    async fn resolve_started_tool(
+        &self,
+        candidates: &[&str],
+        fallback: &str,
+    ) -> Result<String, String> {
+        self.ensure_started().await?;
+        let guard = self.proc.lock().await;
+        let process = guard
+            .as_ref()
+            .ok_or_else(|| "Browser MCP sidecar is not running".to_string())?;
+        Ok(
+            Self::resolve_mcp_tool_name(&process.tool_schemas, candidates)
+                .unwrap_or_else(|| fallback.to_string()),
+        )
     }
 
     pub async fn session_status(&self) -> Value {
@@ -644,29 +670,51 @@ impl BrowserMcpClient {
     }
 
     pub async fn open(&self, url: &str) -> Result<Value, String> {
-        self.call_tool("agent_browser_open", json!({ "url": url }))
-            .await
+        let tool = self
+            .resolve_started_tool(
+                &[
+                    "agent_browser_open",
+                    "browser_open",
+                    "browser_navigate",
+                    "navigate",
+                ],
+                "agent_browser_open",
+            )
+            .await?;
+        self.call_tool(&tool, json!({ "url": url })).await
     }
 
     pub async fn snapshot_interactive(&self, delta: bool) -> Result<Value, String> {
-        self.call_tool(
-            "agent_browser_snapshot",
-            json!({ "interactive": true, "delta": delta }),
-        )
-        .await
+        let tool = self
+            .resolve_started_tool(
+                &["agent_browser_snapshot", "snapshot", "browser_snapshot"],
+                "agent_browser_snapshot",
+            )
+            .await?;
+        self.call_tool(&tool, json!({ "interactive": true, "delta": delta }))
+            .await
     }
 
     pub async fn click_ref(&self, element_ref: &str) -> Result<Value, String> {
-        self.call_tool("agent_browser_click", json!({ "selector": element_ref }))
+        let tool = self
+            .resolve_started_tool(
+                &["agent_browser_click", "browser_click", "click"],
+                "agent_browser_click",
+            )
+            .await?;
+        self.call_tool(&tool, json!({ "selector": element_ref }))
             .await
     }
 
     pub async fn fill_ref(&self, element_ref: &str, value: &str) -> Result<Value, String> {
-        self.call_tool(
-            "agent_browser_fill",
-            json!({ "selector": element_ref, "value": value }),
-        )
-        .await
+        let tool = self
+            .resolve_started_tool(
+                &["agent_browser_fill", "browser_fill", "fill"],
+                "agent_browser_fill",
+            )
+            .await?;
+        self.call_tool(&tool, json!({ "selector": element_ref, "value": value }))
+            .await
     }
 
     pub async fn box_ref(&self, element_ref: &str) -> Result<Value, String> {
@@ -707,20 +755,30 @@ impl BrowserMcpClient {
         confirmation_id: &str,
         allow: bool,
     ) -> Result<Value, String> {
-        let tool = if allow {
-            "agent_browser_confirm"
+        let candidates = if allow {
+            &["agent_browser_confirm", "browser_confirm", "confirm"][..]
         } else {
-            "agent_browser_deny"
+            &["agent_browser_deny", "browser_deny", "deny"][..]
         };
-        self.call_tool(tool, json!({ "id": confirmation_id })).await
+        let fallback = candidates[0];
+        let tool = self.resolve_started_tool(candidates, fallback).await?;
+        self.call_tool(&tool, json!({ "id": confirmation_id }))
+            .await
     }
 
     pub async fn auth_login(&self, profile_name: &str) -> Result<Value, String> {
-        self.call_tool(
-            "agent_browser_auth_login",
-            json!({ "name": profile_name, "noNavigate": true }),
-        )
-        .await
+        let tool = self
+            .resolve_started_tool(
+                &[
+                    "agent_browser_auth_login",
+                    "browser_auth_login",
+                    "auth_login",
+                ],
+                "agent_browser_auth_login",
+            )
+            .await?;
+        self.call_tool(&tool, json!({ "name": profile_name, "noNavigate": true }))
+            .await
     }
 
     pub async fn shutdown(&self) {
@@ -941,6 +999,36 @@ mod tests {
                 json!({ "selector": "@e1", "value": "query" })
             ),
             json!({ "ref": "@e1", "text": "query" })
+        );
+    }
+
+    #[test]
+    fn resolves_alternative_discovered_mcp_tool_names() {
+        let schemas = json!({
+            "tools": [
+                {"name": "browser_navigate"},
+                {"name": "browser_click"},
+                {"name": "snapshot"}
+            ]
+        });
+        assert_eq!(
+            BrowserMcpClient::resolve_mcp_tool_name(
+                &schemas,
+                &[
+                    "agent_browser_open",
+                    "browser_open",
+                    "browser_navigate",
+                    "navigate"
+                ],
+            ),
+            Some("browser_navigate".to_string())
+        );
+        assert_eq!(
+            BrowserMcpClient::resolve_mcp_tool_name(
+                &schemas,
+                &["agent_browser_click", "browser_click", "click"],
+            ),
+            Some("browser_click".to_string())
         );
     }
 
