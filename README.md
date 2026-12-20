@@ -7,6 +7,7 @@ Desktop AI copilot overlay (`Airnxy`, app name **Skydive HUD**): a Tauri (Rust) 
 - Agent core with tool execution and safety safeguards (`copilot-brain`)
 - Vision router for UI grounding (`vision-router`, OpenRouter)
 - OS engine: screen capture, UI tree, actuator, kill-switch (`os-engine`)
+- Chromium browser automation through an `agent-browser mcp` sidecar, with browser action approvals and local saved-credential support
 - HUD + overlay windows (`index.html`, `overlay.html`)
 - CI pipeline (`.github/workflows/ci.yml`)
 
@@ -19,8 +20,9 @@ Desktop AI copilot overlay (`Airnxy`, app name **Skydive HUD**): a Tauri (Rust) 
 
 ### Prerequisites
 
-- Node.js 18+
+- Node.js 22+ (required by the `agent-browser` CLI)
 - Rust (stable) via [rustup](https://rustup.rs)
+- `agent-browser` installed globally (`npm install -g agent-browser`) for Chromium CDP automation
 - Platform Tauri dependencies (on Windows: Microsoft Edge WebView2 â€” usually preinstalled; see Tauri docs for your OS)
 
 ### Run locally
@@ -34,6 +36,27 @@ npm run tauri dev
 ```
 
 This starts the Vite frontend and launches the Tauri desktop app with live reload.
+
+### Browser sidecar
+
+Install the sidecar binary globally with `npm install -g agent-browser`. Airnxy
+starts `agent-browser mcp` only when a Chromium browser is detected. Auto-connect
+requires Chrome's remote debugging to be enabled; Airnxy attaches to the
+currently active tab and keeps using that tab. Override the executable with
+`AIRNXY_AGENT_BROWSER_BINARY` if it is not on `PATH`.
+Browser navigation defaults to the existing HUD approval prompt; customize
+confirmed action categories (such as `navigate`, `click`, or `fill`) with
+`AIRNXY_AGENT_BROWSER_CONFIRM_ACTIONS`.
+`agent-browser` does not permit `--allowed-domains` while attaching through
+CDP/auto-connect, so setting `AIRNXY_AGENT_BROWSER_ALLOWED_DOMAINS` makes
+Airnxy fail over to native UI Automation and vision instead of weakening that
+restriction.
+
+To use saved site credentials, configure a profile with the `agent-browser auth`
+CLI outside Airnxy (use `--password-stdin` rather than a password argument).
+Then request `browser_auth_login` with that profile's name. It only fills saved
+credentials on the current page, validates the page origin, and never returns
+credentials to the model.
 
 ### Web-only frontend (no desktop shell)
 

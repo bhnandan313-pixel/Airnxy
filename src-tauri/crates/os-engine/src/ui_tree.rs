@@ -26,7 +26,37 @@ pub struct UiSnapshot {
     pub elements: Vec<UiNode>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PerceptionRoute {
+    BrowserCdp,
+    NativeUia,
+    VisionFallback,
+}
+
 impl UiSnapshot {
+    pub fn recommended_route(&self) -> PerceptionRoute {
+        let title = self.active_app.to_lowercase();
+        let is_chromium_browser = [
+            "google chrome",
+            "microsoft edge",
+            "brave",
+            "arc",
+            "chromium",
+            "vivaldi",
+        ]
+        .iter()
+        .any(|hint| title.ends_with(hint) || title.contains(&format!(" - {hint}")));
+
+        if is_chromium_browser {
+            PerceptionRoute::BrowserCdp
+        } else if self.elements.len() >= 3 {
+            PerceptionRoute::NativeUia
+        } else {
+            PerceptionRoute::VisionFallback
+        }
+    }
+
     pub fn to_llm_text(&self) -> String {
         let mut out = format!(
             "ACTIVE WINDOW: \"{}\" (screen {}x{})\nINTERACTIVE ELEMENTS ({}):\n",
@@ -517,7 +547,55 @@ pub fn set_value_by_runtime_id(_runtime_id: &[i32], _text: &str) -> Result<bool,
 
 #[cfg(test)]
 mod tests {
-    use super::{UiNode, UiSnapshot};
+    use super::{PerceptionRoute, UiNode, UiSnapshot};
+
+    fn snapshot(active_app: &str, element_count: usize) -> UiSnapshot {
+        UiSnapshot {
+            active_app: active_app.to_string(),
+            window_bounds: [0, 0, 1000, 800],
+            screen_width: 1000,
+            screen_height: 800,
+            elements: (0..element_count)
+                .map(|index| UiNode {
+                    id: index + 1,
+                    role: "Button".to_string(),
+                    name: format!("Button {index}"),
+                    value: None,
+                    automation_id: None,
+                    bounds: [0, 0, 10, 10],
+                    center_x: 5,
+                    center_y: 5,
+                    norm_x: 5.0,
+                    norm_y: 5.0,
+                    runtime_id: vec![],
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn recommends_browser_cdp_for_chromium_windows() {
+        assert_eq!(
+            snapshot("Search - Google Chrome", 0).recommended_route(),
+            PerceptionRoute::BrowserCdp
+        );
+        assert_eq!(
+            snapshot("Settings - Microsoft Edge", 0).recommended_route(),
+            PerceptionRoute::BrowserCdp
+        );
+    }
+
+    #[test]
+    fn recommends_native_uia_or_vision_for_other_windows() {
+        assert_eq!(
+            snapshot("File Explorer", 3).recommended_route(),
+            PerceptionRoute::NativeUia
+        );
+        assert_eq!(
+            snapshot("Canvas App", 2).recommended_route(),
+            PerceptionRoute::VisionFallback
+        );
+    }
 
     #[test]
     fn snapshot_formats_elements_and_looks_them_up_by_id() {

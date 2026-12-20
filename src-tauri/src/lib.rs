@@ -1,7 +1,7 @@
 mod commands;
 mod overlay;
 
-use copilot_brain::{ApprovalBroker, ModelCooldowns};
+use copilot_brain::{ApprovalBroker, BrowserMcpClient, ModelCooldowns};
 use os_engine::{KillSwitch, ScreenCapturer};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -29,12 +29,15 @@ pub fn run() {
     let ks_for_setup = kill_switch.clone();
     let approvals = ApprovalBroker::new();
     let approvals_for_setup = approvals.clone();
+    let browser_mcp = Arc::new(BrowserMcpClient::default());
+    let browser_mcp_for_setup = Arc::downgrade(&browser_mcp);
 
     tauri::Builder::default()
         .manage(commands::OsEngineState {
             kill_switch,
             capturer: Arc::new(Mutex::new(ScreenCapturer::default())),
             approvals,
+            browser_mcp,
             agent_running: Arc::new(AtomicBool::new(false)),
             vision_router: VisionRouter::from_env().map(Arc::new),
             brain_cooldowns: ModelCooldowns::default(),
@@ -53,6 +56,7 @@ pub fn run() {
         .setup(move |app| {
             let handle = app.handle().clone();
             let approvals_for_ks = approvals_for_setup.clone();
+            let browser_mcp_for_ks = browser_mcp_for_setup.clone();
             ks_for_setup
                 .spawn_listener(move |reason| {
                     if matches!(
@@ -62,6 +66,11 @@ pub fn run() {
                             | os_engine::KillReason::ListenerDied
                     ) {
                         approvals_for_ks.cancel_all();
+                    }
+                    if let Some(browser_mcp) = browser_mcp_for_ks.upgrade() {
+                        tauri::async_runtime::spawn(async move {
+                            browser_mcp.shutdown().await;
+                        });
                     }
                     let _ = handle.emit("airnxy://killswitch", reason);
                 })

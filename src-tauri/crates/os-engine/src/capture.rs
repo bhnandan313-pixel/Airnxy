@@ -11,6 +11,19 @@ pub fn primary_monitor_size() -> (u32, u32) {
         .unwrap_or((1920, 1080))
 }
 
+pub fn primary_monitor_geometry() -> ((i32, i32), (u32, u32)) {
+    Monitor::all()
+        .ok()
+        .and_then(|monitors| monitors.into_iter().find(|monitor| monitor.is_primary()))
+        .map(|monitor| {
+            (
+                (monitor.x(), monitor.y()),
+                (monitor.width(), monitor.height()),
+            )
+        })
+        .unwrap_or(((0, 0), (1920, 1080)))
+}
+
 const TARGET_MAX_W: u32 = 1280;
 const TARGET_MAX_H: u32 = 720;
 const DIFF_THUMB_W: u32 = 64;

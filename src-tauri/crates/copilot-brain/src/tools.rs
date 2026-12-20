@@ -74,6 +74,39 @@ pub enum AgentToolCall {
         #[serde(default)]
         window_title: Option<String>,
     },
+    BrowserSnapshot {
+        #[serde(default)]
+        delta: bool,
+    },
+    BrowserOpen {
+        url: String,
+    },
+    BrowserClick {
+        element_ref: String,
+        #[serde(default)]
+        target_label: Option<String>,
+    },
+    BrowserFill {
+        element_ref: String,
+        value: String,
+        #[serde(default)]
+        target_label: Option<String>,
+    },
+    BrowserAuthLogin {
+        profile: String,
+    },
+    BrowserClickRef {
+        selector: String,
+        target_label: String,
+    },
+    BrowserFillRef {
+        selector: String,
+        value: String,
+        target_label: String,
+    },
+    BrowserAuthLoginLegacy {
+        profile_name: String,
+    },
     ClickUiElement {
         element_id: usize,
         #[serde(default)]
@@ -143,6 +176,14 @@ pub enum OverlayCommand {
         label: Option<String>,
         color: String,
     },
+    RefBadge {
+        id: String,
+        norm_x: f32,
+        norm_y: f32,
+        ref_id: String,
+        label: String,
+        color: String,
+    },
     Toast {
         id: String,
         text: String,
@@ -204,6 +245,13 @@ impl AgentToolCall {
                 | Self::SetUiText { .. }
                 | Self::PressHotkey { .. }
                 | Self::Scroll { .. }
+                | Self::BrowserOpen { .. }
+                | Self::BrowserClick { .. }
+                | Self::BrowserFill { .. }
+                | Self::BrowserAuthLogin { .. }
+                | Self::BrowserClickRef { .. }
+                | Self::BrowserFillRef { .. }
+                | Self::BrowserAuthLoginLegacy { .. }
         )
     }
 }
@@ -318,8 +366,79 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
         }
     }));
 
+    tools.push(json!({
+        "type": "function",
+        "function": {
+            "name": "browser_snapshot",
+            "description": "Reads the active browser page's interactive accessibility tree. Use delta=true after the first snapshot to retrieve changes only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "delta": { "type": "boolean" }
+                }
+            }
+        }
+    }));
+
     if mode == AgentMode::Act {
         tools.extend([
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "browser_open",
+                    "description": "Opens a URL in the connected browser. The browser sidecar's domain restrictions still apply.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": { "url": { "type": "string" } },
+                        "required": ["url"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "browser_click_ref",
+                    "description": "Clicks an interactive browser element reference such as @e1.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "selector": { "type": "string" },
+                            "target_label": { "type": "string", "description": "Accessible name of the target; used by Airnxy safety checks." }
+                        },
+                        "required": ["selector", "target_label"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "browser_fill_ref",
+                    "description": "Fills a browser input reference such as @e1.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "selector": { "type": "string" },
+                            "value": { "type": "string" },
+                            "target_label": { "type": "string", "description": "Accessible name of the target." }
+                        },
+                        "required": ["selector", "value", "target_label"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "browser_auth_login",
+                    "description": "Fills credentials from the named local agent-browser auth profile on the current login page. Credentials are not returned to the model and navigation is disabled.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "profile_name": { "type": "string", "description": "Name used with `agent-browser auth save`." }
+                        },
+                        "required": ["profile_name"]
+                    }
+                }
+            }),
             json!({
                 "type": "function",
                 "function": {
@@ -441,11 +560,15 @@ mod tests {
     fn ui_tree_is_available_in_both_modes_but_actions_only_in_act_mode() {
         let guide_tools = tool_definitions(AgentMode::Guide);
         assert!(has_tool(&guide_tools, "read_ui_tree"));
+        assert!(has_tool(&guide_tools, "browser_snapshot"));
+        assert!(!has_tool(&guide_tools, "browser_click_ref"));
         assert!(!has_tool(&guide_tools, "click_ui_element"));
         assert!(!has_tool(&guide_tools, "set_ui_text"));
 
         let act_tools = tool_definitions(AgentMode::Act);
         assert!(has_tool(&act_tools, "read_ui_tree"));
+        assert!(has_tool(&act_tools, "browser_click_ref"));
+        assert!(has_tool(&act_tools, "browser_auth_login"));
         assert!(has_tool(&act_tools, "click_ui_element"));
         assert!(has_tool(&act_tools, "set_ui_text"));
     }
@@ -465,5 +588,9 @@ mod tests {
         let set_text =
             AgentToolCall::parse("set_ui_text", r#"{"element_id":1,"text":"hello"}"#).unwrap();
         assert!(set_text.is_desktop_action());
+
+        let auth_login =
+            AgentToolCall::parse("browser_auth_login", r#"{"profile_name":"work"}"#).unwrap();
+        assert!(auth_login.is_desktop_action());
     }
 }

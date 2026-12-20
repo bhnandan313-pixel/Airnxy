@@ -1,7 +1,7 @@
 use crate::overlay::{OverlayEvent, OverlayShape, OverlayTheme, new_shape_id};
 use copilot_brain::{
-    AgentMode, AgentProviderMode, ApprovalBroker, CopilotAgent, CopilotModel, CopilotStatus,
-    DeviceCodeResponse, GitHubCopilotAuth, ModelCooldowns, clear_model_cooldowns,
+    AgentMode, AgentProviderMode, ApprovalBroker, BrowserMcpClient, CopilotAgent, CopilotModel,
+    CopilotStatus, DeviceCodeResponse, GitHubCopilotAuth, ModelCooldowns, clear_model_cooldowns,
 };
 use os_engine::{Actuator, CaptureMeta, KillReason, KillSwitch, MouseSpeed, ScreenCapturer};
 use serde::Serialize;
@@ -156,6 +156,7 @@ pub struct OsEngineState {
     pub kill_switch: KillSwitch,
     pub capturer: Arc<Mutex<ScreenCapturer>>,
     pub approvals: ApprovalBroker,
+    pub browser_mcp: Arc<BrowserMcpClient>,
     pub agent_running: Arc<AtomicBool>,
     pub vision_router: Result<Arc<VisionRouter>, String>,
     pub brain_cooldowns: ModelCooldowns,
@@ -219,6 +220,7 @@ pub async fn run_agent_prompt(
         Arc::clone(&state.capturer),
         state.kill_switch.clone(),
         state.approvals.clone(),
+        Arc::clone(&state.browser_mcp),
         vision_router,
         Arc::clone(&state.brain_cooldowns),
         openrouter_api_key,
@@ -434,6 +436,10 @@ pub async fn test_smooth_move(
 pub fn emergency_stop(app: AppHandle, state: State<'_, OsEngineState>) {
     state.kill_switch.trigger_abort();
     state.approvals.cancel_all();
+    let browser_mcp = Arc::clone(&state.browser_mcp);
+    tauri::async_runtime::spawn(async move {
+        browser_mcp.shutdown().await;
+    });
     let _ = app.emit("airnxy://killswitch", KillReason::ManualStop);
 }
 

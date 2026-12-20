@@ -41,6 +41,17 @@ function toOverlayShape(command: AgentOverlayEvent): OverlayShape | null {
         bg_color: '#090d16',
         ttl_ms: normalizeTtlMs(8),
       };
+    case 'ref_badge':
+      return {
+        kind: 'ref_badge',
+        id: command.id,
+        x: clampCoordinate(command.norm_x),
+        y: clampCoordinate(command.norm_y),
+        ref_id: command.ref_id,
+        label: command.label,
+        accent_color: command.color,
+        ttl_ms: normalizeTtlMs(8),
+      };
     case 'toast':
       return {
         kind: 'toast_banner',
@@ -91,7 +102,9 @@ export function OverlayApp() {
 
       const safeShape: OverlayShape = {
         ...shape,
-        ...(shape.kind === 'arrow_note' || shape.kind === 'circle_highlight'
+        ...(shape.kind === 'arrow_note' ||
+        shape.kind === 'circle_highlight' ||
+        shape.kind === 'ref_badge'
           ? {
               x: clampCoordinate(shape.x),
               y: clampCoordinate(shape.y),
@@ -207,6 +220,25 @@ export function OverlayApp() {
               screenW={viewport.w}
               screenH={viewport.h}
             />
+          );
+        }
+        if (shape.kind === 'ref_badge') {
+          return (
+            <div
+              key={shape.id}
+              style={{
+                left: `${(shape.x / 1000) * 100}%`,
+                top: `${(shape.y / 1000) * 100}%`,
+                borderColor: shape.accent_color,
+                boxShadow: `0 0 16px ${shape.accent_color}70`,
+              }}
+              className="pointer-events-none fixed -translate-x-1/2 -translate-y-1/2 rounded-md border bg-slate-950/95 px-2 py-1 text-xs font-semibold text-slate-50 shadow-lg"
+            >
+              <span style={{ color: shape.accent_color }}>
+                [{shape.ref_id}]
+              </span>{' '}
+              {shape.label}
+            </div>
           );
         }
         return (

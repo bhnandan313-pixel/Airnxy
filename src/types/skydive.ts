@@ -76,6 +76,16 @@ export type AgentEvent =
     }
   | {
       type: 'overlay';
+      kind: 'ref_badge';
+      id: string;
+      norm_x: number;
+      norm_y: number;
+      ref_id: string;
+      label: string;
+      color: string;
+    }
+  | {
+      type: 'overlay';
       kind: 'toast';
       id: string;
       text: string;
@@ -100,6 +110,16 @@ export interface VisionCalloutPayload {
 }
 
 export type OverlayShape =
+  | {
+      kind: 'ref_badge';
+      id: string;
+      x: number;
+      y: number;
+      ref_id: string;
+      label: string;
+      accent_color: string;
+      ttl_ms: number | null;
+    }
   | {
       kind: 'arrow_note';
       id: string;
