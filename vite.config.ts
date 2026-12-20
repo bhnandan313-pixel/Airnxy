@@ -1,10 +1,9 @@
-import { resolve } from 'path';
+import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
-import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [tailwindcss()],
   clearScreen: false,
   server: {
     port: 1420,
@@ -14,9 +13,10 @@ export default defineConfig({
     },
   },
   build: {
+    target: 'es2022',
     rollupOptions: {
       input: {
-        hud: resolve(__dirname, 'index.html'),
+        main: resolve(__dirname, 'index.html'),
         overlay: resolve(__dirname, 'overlay.html'),
       },
     },

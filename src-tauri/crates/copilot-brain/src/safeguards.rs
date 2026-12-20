@@ -1,288 +1,263 @@
-use crate::tools::{AgentMode, AgentToolCall, ApprovalRequest};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use crate::tools::ToolAction;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Mutex;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-#[derive(Debug, Clone)]
-pub enum SafeguardVerdict {
-    Allow,
-    RequireApproval(ApprovalRequest),
-    Block(String),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+    Critical,
 }
 
-const RISKY_CLICK_KEYWORDS: &[&str] = &[
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub request_id: String,
+    pub action_summary: String,
+    pub reason: String,
+    pub risk_level: RiskLevel,
+    pub norm_x: Option<f32>,
+    pub norm_y: Option<f32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approved,
+    Denied,
+}
+
+#[derive(Debug, Clone)]
+pub enum SafeguardDecision {
+    Allow,
+    RequireApproval(ApprovalRequest),
+}
+
+const HIGH_RISK_WORDS: &[&str] = &[
     "delete",
     "remove",
     "erase",
-    "trash",
-    "empty bin",
-    "send",
+    "format",
+    "uninstall",
+    "shutdown",
+    "restart",
+    "purchase",
+    "checkout",
+    "pay",
+    "payment",
+    "transfer",
     "submit",
     "publish",
-    "post",
-    "purchase",
-    "buy now",
-    "pay",
-    "checkout",
-    "transfer",
-    "wire",
-    "uninstall",
-    "format",
-    "wipe",
-    "reset",
+    "send",
+    "confirm",
+    "approve",
+    "revoke",
     "terminate",
-    "confirm order",
 ];
 
-const RISKY_TEXT_PATTERNS: &[&str] = &[
-    "rm -rf",
-    "rm -r",
-    "del /f",
-    "rmdir /s",
-    "remove-item",
-    "format ",
-    "diskpart",
-    "shutdown",
-    "restart-computer",
-    "drop table",
-    "drop database",
-    "truncate table",
-    "curl ",
-    "invoke-expression",
-    "iex ",
-    "reg delete",
+const SENSITIVE_FIELD_WORDS: &[&str] = &[
+    "password",
+    "passcode",
+    "pin",
+    "ssn",
+    "credit",
+    "card",
+    "cvv",
+    "secret",
+    "token",
+    "otp",
 ];
 
-const TERMINAL_APP_HINTS: &[&str] = &[
-    "powershell",
-    "command prompt",
-    "cmd.exe",
-    "windows terminal",
-    "terminal",
-    "bash",
-    "wsl",
-];
-
-const MESSAGING_APP_HINTS: &[&str] = &[
-    "outlook", "gmail", "mail", "slack", "discord", "teams", "whatsapp", "telegram", "messages",
-];
-
-/// Tier-1 instant (<1ms) deterministic rule filter.
 pub fn evaluate_action(
-    call: &AgentToolCall,
-    mode: AgentMode,
-    active_app: &str,
-) -> SafeguardVerdict {
-    if mode == AgentMode::Guide && call.is_desktop_action() {
-        return SafeguardVerdict::Block(
-            "Desktop actions are disabled in Guide Mode. Use draw_arrow_note or draw_circle instead."
-                .to_string(),
-        );
-    }
-
-    let app_lower = active_app.to_lowercase();
-    let is_terminal = TERMINAL_APP_HINTS.iter().any(|h| app_lower.contains(h));
-    let is_messaging = MESSAGING_APP_HINTS.iter().any(|h| app_lower.contains(h));
-
-    match call {
-        AgentToolCall::Click {
-            x,
-            y,
-            target_label,
-            double_click,
-            ..
-        } => {
-            let label = target_label.as_deref().unwrap_or("target element");
-            let label_lower = label.to_lowercase();
-
-            if let Some(hit) = RISKY_CLICK_KEYWORDS
-                .iter()
-                .find(|&&kw| label_lower.contains(kw))
-            {
-                return SafeguardVerdict::RequireApproval(ApprovalRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    action_summary: format!(
-                        "{} on \"{label}\"",
-                        if *double_click {
-                            "Double-click"
-                        } else {
-                            "Click"
-                        }
-                    ),
-                    reason: format!(
-                        "Matched high-impact UI action keyword ('{hit}') in {active_app}."
-                    ),
-                    risk_level: "high".to_string(),
-                    norm_x: Some(*x),
-                    norm_y: Some(*y),
-                });
+    action: &ToolAction,
+    target_coords: Option<(f32, f32)>,
+) -> SafeguardDecision {
+    match action {
+        ToolAction::Click { norm_x, norm_y, label }
+        | ToolAction::DoubleClick { norm_x, norm_y, label }
+        | ToolAction::RightClick { norm_x, norm_y, label } => {
+            if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
+                return require(
+                    format!("Click '{label}'"),
+                    format!("Action label contains sensitive action word '{word}'"),
+                    RiskLevel::High,
+                    Some((*norm_x, *norm_y)),
+                );
             }
-            SafeguardVerdict::Allow
+            SafeguardDecision::Allow
         }
-
-        AgentToolCall::TypeText { text, press_enter } => {
-            let lower = text.to_lowercase();
-
-            if let Some(pat) = RISKY_TEXT_PATTERNS.iter().find(|&&p| lower.contains(p)) {
-                return SafeguardVerdict::RequireApproval(ApprovalRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    action_summary: format!("Type command: \"{text}\""),
-                    reason: format!("Text contains potentially destructive pattern ('{pat}')."),
-                    risk_level: "critical".to_string(),
-                    norm_x: None,
-                    norm_y: None,
-                });
+        ToolAction::ClickUiElement { label, runtime_id } => {
+            if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
+                return require(
+                    format!("Invoke UI element '{}'", if label.is_empty() { runtime_id } else { label }),
+                    format!("UI target contains sensitive action word '{word}'"),
+                    RiskLevel::High,
+                    target_coords,
+                );
             }
-
-            if is_terminal && *press_enter {
-                return SafeguardVerdict::RequireApproval(ApprovalRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    action_summary: format!("Execute in {active_app}: \"{text}\""),
-                    reason: "Executing a shell command with Enter requires confirmation."
-                        .to_string(),
-                    risk_level: "high".to_string(),
-                    norm_x: None,
-                    norm_y: None,
-                });
-            }
-
-            if is_messaging && *press_enter {
-                return SafeguardVerdict::RequireApproval(ApprovalRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    action_summary: format!("Send message in {active_app}: \"{text}\""),
-                    reason: "Sending a message or email to others requires confirmation."
-                        .to_string(),
-                    risk_level: "medium".to_string(),
-                    norm_x: None,
-                    norm_y: None,
-                });
-            }
-
-            SafeguardVerdict::Allow
+            SafeguardDecision::Allow
         }
-
-        AgentToolCall::PressHotkey { keys } => {
-            let norm: Vec<String> = keys.iter().map(|k| k.trim().to_lowercase()).collect();
-            let combo = norm.join("+");
-
-            let risky_reason = match combo.as_str() {
-                "shift+delete" | "shift+del" => {
-                    Some("Permanently deletes items bypassing the Recycle Bin.")
-                }
-                "alt+f4" => Some("Force-closes the currently active application window."),
-                "win+r" => Some("Opens the Windows Run command dialog."),
-                "ctrl+enter" if is_messaging => {
-                    Some("Sends the drafted email or message in the active app.")
-                }
-                "ctrl+shift+delete" | "ctrl+shift+del" => {
-                    Some("Opens clear browsing/system data dialog.")
-                }
-                _ => None,
-            };
-
-            if let Some(reason) = risky_reason {
-                return SafeguardVerdict::RequireApproval(ApprovalRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    action_summary: format!("Press shortcut: {}", keys.join(" + ")),
-                    reason: reason.to_string(),
-                    risk_level: "high".to_string(),
-                    norm_x: None,
-                    norm_y: None,
-                });
+        ToolAction::SetUiText { label, text, .. } => {
+            if let Some(word) = match_word_boundary(label, SENSITIVE_FIELD_WORDS) {
+                return require(
+                    format!("Enter text into '{label}'"),
+                    format!("Target field appears sensitive ('{word}')"),
+                    RiskLevel::Medium,
+                    target_coords,
+                );
             }
-
-            SafeguardVerdict::Allow
-        }
-
-        AgentToolCall::BrowserOpen { url } => {
-            match crate::browser_mcp::validate_url_policy(
-                url,
-                &[],
-                &crate::browser_mcp::DEFAULT_BLOCKED_DOMAINS
-                    .iter()
-                    .map(|domain| (*domain).to_string())
-                    .collect::<Vec<_>>(),
-            ) {
-                Ok(()) => SafeguardVerdict::Allow,
-                Err(reason) => SafeguardVerdict::Block(reason),
+            if contains_shell_danger(text) {
+                return require(
+                    "Type potentially destructive command".to_string(),
+                    "Text resembles a destructive shell command".to_string(),
+                    RiskLevel::Critical,
+                    target_coords,
+                );
             }
+            SafeguardDecision::Allow
         }
-
-        AgentToolCall::BrowserClick {
-            element_ref,
-            target_label,
-        } => {
-            let label = target_label.as_deref().unwrap_or(element_ref.as_str());
-            let lower = label.to_lowercase();
-            if let Some(hit) = RISKY_CLICK_KEYWORDS
-                .iter()
-                .find(|&&keyword| lower.contains(keyword))
-            {
-                return SafeguardVerdict::RequireApproval(ApprovalRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    action_summary: format!("Browser click {element_ref} (\"{label}\")"),
-                    reason: format!("Matched high-impact browser action ('{hit}')."),
-                    risk_level: "high".to_string(),
-                    norm_x: None,
-                    norm_y: None,
-                });
+        ToolAction::TypeText { text } => {
+            if contains_shell_danger(text) {
+                return require(
+                    "Type potentially destructive command".to_string(),
+                    "Text resembles a destructive shell command".to_string(),
+                    RiskLevel::Critical,
+                    target_coords,
+                );
             }
-            SafeguardVerdict::Allow
+            SafeguardDecision::Allow
         }
-
-        AgentToolCall::BrowserFill {
-            element_ref,
-            value,
-            target_label,
-        } => {
-            let lower = value.to_lowercase();
-            if let Some(pattern) = RISKY_TEXT_PATTERNS
-                .iter()
-                .find(|&&pattern| lower.contains(pattern))
-            {
-                return SafeguardVerdict::RequireApproval(ApprovalRequest {
-                    request_id: Uuid::new_v4().to_string(),
-                    action_summary: format!(
-                        "Fill {element_ref} ({})",
-                        target_label.as_deref().unwrap_or("input")
-                    ),
-                    reason: format!("Input contains sensitive/destructive pattern ('{pattern}')."),
-                    risk_level: "high".to_string(),
-                    norm_x: None,
-                    norm_y: None,
-                });
+        ToolAction::PressHotkey { keys } => {
+            let normalized = normalize_hotkey_set(keys);
+            if is_dangerous_hotkey(&normalized) {
+                return require(
+                    format!("Press hotkey {}", keys.join("+")),
+                    "Shortcut can close, delete, or submit data".to_string(),
+                    RiskLevel::High,
+                    target_coords,
+                );
             }
-            SafeguardVerdict::Allow
+            SafeguardDecision::Allow
         }
-
-        AgentToolCall::BrowserAuthLogin { profile } => {
-            SafeguardVerdict::RequireApproval(ApprovalRequest {
-                request_id: Uuid::new_v4().to_string(),
-                action_summary: format!("Inject saved Auth Vault login for profile \"{profile}\""),
-                reason: "Credential injection requires explicit human approval.".to_string(),
-                risk_level: "critical".to_string(),
-                norm_x: None,
-                norm_y: None,
-            })
+        ToolAction::BrowserClick { ref_id, label } => {
+            if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
+                return require(
+                    format!("Click browser element '{}' ({ref_id})", if label.is_empty() { ref_id } else { label }),
+                    format!("Browser button contains sensitive action word '{word}'"),
+                    RiskLevel::High,
+                    target_coords,
+                );
+            }
+            SafeguardDecision::Allow
         }
-
-        _ => SafeguardVerdict::Allow,
+        ToolAction::BrowserFill { ref_id, label, value } => {
+            if let Some(word) = match_word_boundary(label, SENSITIVE_FIELD_WORDS) {
+                return require(
+                    format!("Fill browser field '{}' ({ref_id})", if label.is_empty() { ref_id } else { label }),
+                    format!("Browser input appears sensitive ('{word}')"),
+                    RiskLevel::Medium,
+                    target_coords,
+                );
+            }
+            if contains_shell_danger(value) {
+                return require(
+                    format!("Fill browser field {ref_id}"),
+                    "Text resembles a destructive command".to_string(),
+                    RiskLevel::High,
+                    target_coords,
+                );
+            }
+            SafeguardDecision::Allow
+        }
+        _ => SafeguardDecision::Allow,
     }
 }
 
-/// Manages Tier-2 pause/resume channels between the agent loop and the HUD UI.
-#[derive(Clone, Default)]
+fn require(
+    action_summary: String,
+    reason: String,
+    risk_level: RiskLevel,
+    coords: Option<(f32, f32)>,
+) -> SafeguardDecision {
+    SafeguardDecision::RequireApproval(ApprovalRequest {
+        request_id: Uuid::new_v4().to_string(),
+        action_summary,
+        reason,
+        risk_level,
+        norm_x: coords.map(|(x, _)| x),
+        norm_y: coords.map(|(_, y)| y),
+    })
+}
+
+/// Tokenizes on non-alphanumeric boundaries so 'wireless' won't match 'wire'
+/// and 'reset zoom' won't falsely trigger.
+pub fn match_word_boundary<'a>(text: &str, words: &'a [&'a str]) -> Option<&'a str> {
+    let lower = text.to_ascii_lowercase();
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(&hit) = words.iter().find(|&&w| w == token) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+pub fn normalize_hotkey_set(keys: &[String]) -> BTreeSet<String> {
+    keys.iter()
+        .map(|k| match k.trim().to_ascii_lowercase().as_str() {
+            "control" | "ctrl" => "ctrl".to_string(),
+            "return" | "enter" => "enter".to_string(),
+            "del" | "delete" => "delete".to_string(),
+            "cmd" | "command" | "win" | "windows" | "super" | "meta" => "meta".to_string(),
+            "option" | "alt" => "alt".to_string(),
+            other => other.to_string(),
+        })
+        .collect()
+}
+
+fn is_dangerous_hotkey(set: &BTreeSet<String>) -> bool {
+    let has = |k: &str| set.contains(k);
+    (has("alt") && has("f4"))
+        || (has("shift") && has("delete"))
+        || (has("ctrl") && has("enter"))
+        || (has("ctrl") && has("w"))
+        || (has("ctrl") && has("q"))
+        || (has("ctrl") && has("alt") && has("delete"))
+}
+
+fn contains_shell_danger(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("rm -rf")
+        || lower.contains("format c:")
+        || lower.contains("del /f /s /q")
+        || lower.contains("remove-item -recurse -force")
+        || lower.contains("shutdown /s")
+}
+
 pub struct ApprovalBroker {
-    pending: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<ApprovalDecision>>>,
+}
+
+impl Default for ApprovalBroker {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ApprovalBroker {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            pending: Mutex::new(HashMap::new()),
+        }
     }
 
-    pub fn register(&self, request_id: &str) -> oneshot::Receiver<bool> {
+    pub fn register(&self, request_id: &str) -> oneshot::Receiver<ApprovalDecision> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut map) = self.pending.lock() {
             map.insert(request_id.to_string(), tx);
@@ -290,21 +265,19 @@ impl ApprovalBroker {
         rx
     }
 
-    pub fn resolve(&self, request_id: &str, approved: bool) -> bool {
+    pub fn resolve(&self, request_id: &str, decision: ApprovalDecision) -> bool {
         if let Ok(mut map) = self.pending.lock() {
             if let Some(tx) = map.remove(request_id) {
-                return tx.send(approved).is_ok();
+                return tx.send(decision).is_ok();
             }
         }
-
         false
     }
 
-    /// Denies and unblocks all waiting prompts immediately (called on KillSwitch abort).
     pub fn cancel_all(&self) {
         if let Ok(mut map) = self.pending.lock() {
             for (_, tx) in map.drain() {
-                let _ = tx.send(false);
+                let _ = tx.send(ApprovalDecision::Denied);
             }
         }
     }
@@ -312,64 +285,44 @@ impl ApprovalBroker {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_action, SafeguardVerdict};
-    use crate::tools::{AgentMode, AgentToolCall};
-    use os_engine::ClickButton;
+    use super::{evaluate_action, normalize_hotkey_set, SafeguardDecision};
+    use crate::tools::ToolAction;
 
-    fn click(target_label: &str) -> AgentToolCall {
-        AgentToolCall::Click {
-            x: 500.0,
-            y: 500.0,
-            button: ClickButton::Left,
-            double_click: false,
-            target_label: Some(target_label.to_string()),
+    #[test]
+    fn normalizes_reordered_and_aliased_hotkeys() {
+        let action = ToolAction::PressHotkey {
+            keys: vec!["Delete".into(), "Shift".into()],
+        };
+        assert!(matches!(
+            evaluate_action(&action, None),
+            SafeguardDecision::RequireApproval(_)
+        ));
+
+        let alias_set = normalize_hotkey_set(&["Control".into(), "Return".into()]);
+        assert!(alias_set.contains("ctrl") && alias_set.contains("enter"));
+    }
+
+    #[test]
+    fn word_boundary_avoids_false_positives_and_preserves_browser_coords() {
+        let benign = ToolAction::BrowserClick {
+            ref_id: "e2".into(),
+            label: "Wireless Settings".into(),
+        };
+        assert!(matches!(
+            evaluate_action(&benign, Some((420.0, 210.0))),
+            SafeguardDecision::Allow
+        ));
+
+        let risky = ToolAction::BrowserClick {
+            ref_id: "e9".into(),
+            label: "Submit Payment".into(),
+        };
+        match evaluate_action(&risky, Some((610.0, 740.0))) {
+            SafeguardDecision::RequireApproval(req) => {
+                assert_eq!(req.norm_x, Some(610.0));
+                assert_eq!(req.norm_y, Some(740.0));
+            }
+            SafeguardDecision::Allow => panic!("Expected approval requirement"),
         }
-    }
-
-    #[test]
-    fn guide_mode_blocks_desktop_actions() {
-        assert!(matches!(
-            evaluate_action(&click("Settings"), AgentMode::Guide, "VS Code"),
-            SafeguardVerdict::Block(_)
-        ));
-    }
-
-    #[test]
-    fn guide_mode_blocks_uia_desktop_actions() {
-        let click = AgentToolCall::ClickUiElement {
-            element_id: 1,
-            double_click: false,
-            prefer_semantic: true,
-        };
-        let set_text = AgentToolCall::SetUiText {
-            element_id: 1,
-            text: "hello".to_string(),
-            press_enter: false,
-        };
-
-        assert!(matches!(
-            evaluate_action(&click, AgentMode::Guide, "Example"),
-            SafeguardVerdict::Block(_)
-        ));
-        assert!(matches!(
-            evaluate_action(&set_text, AgentMode::Guide, "Example"),
-            SafeguardVerdict::Block(_)
-        ));
-    }
-
-    #[test]
-    fn act_mode_requires_approval_for_destructive_clicks() {
-        assert!(matches!(
-            evaluate_action(&click("Delete file"), AgentMode::Act, "Explorer"),
-            SafeguardVerdict::RequireApproval(_)
-        ));
-    }
-
-    #[test]
-    fn act_mode_allows_low_risk_clicks() {
-        assert!(matches!(
-            evaluate_action(&click("Settings"), AgentMode::Act, "VS Code"),
-            SafeguardVerdict::Allow
-        ));
     }
 }

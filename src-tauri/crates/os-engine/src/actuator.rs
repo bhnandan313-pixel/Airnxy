@@ -1,298 +1,243 @@
 use crate::killswitch::KillSwitch;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MouseSpeed {
     Slow,
-    #[default]
     Normal,
     Fast,
 }
 
+impl Default for MouseSpeed {
+    fn default() -> Self {
+        Self::Normal
+    }
+}
+
 impl MouseSpeed {
-    fn duration_ms(self) -> u64 {
+    fn step_count(self) -> usize {
         match self {
-            Self::Slow => 650,
-            Self::Normal => 320,
-            Self::Fast => 140,
+            Self::Slow => 28,
+            Self::Normal => 18,
+            Self::Fast => 10,
         }
     }
-}
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClickButton {
-    Left,
-    Right,
-    Middle,
-}
-
-impl From<ClickButton> for Button {
-    fn from(b: ClickButton) -> Self {
-        match b {
-            ClickButton::Left => Button::Left,
-            ClickButton::Right => Button::Right,
-            ClickButton::Middle => Button::Middle,
-        }
-    }
-}
-
-/// Ensures `agent_active` always resets to false even if an error or abort returns early.
-struct ActiveGuard<'a>(&'a KillSwitch);
-impl Drop for ActiveGuard<'_> {
-    fn drop(&mut self) {
-        self.0.set_agent_active(false);
-    }
-}
-
-struct ModifierGuard<'a> {
-    enigo: &'a mut Enigo,
-    pressed: Vec<Key>,
-}
-
-impl Drop for ModifierGuard<'_> {
-    fn drop(&mut self) {
-        for &key in self.pressed.iter().rev() {
-            let _ = self.enigo.key(key, Direction::Release);
+    fn step_delay(self) -> Duration {
+        match self {
+            Self::Slow => Duration::from_millis(14),
+            Self::Normal => Duration::from_millis(9),
+            Self::Fast => Duration::from_millis(6),
         }
     }
 }
 
 pub struct Actuator {
-    kill_switch: KillSwitch,
+    killswitch: Arc<KillSwitch>,
+    speed: Mutex<MouseSpeed>,
+    last_pos: Mutex<(i32, i32)>,
 }
 
 impl Actuator {
-    pub fn new(kill_switch: KillSwitch) -> Self {
-        Self { kill_switch }
+    pub fn new(killswitch: Arc<KillSwitch>) -> Self {
+        Self {
+            killswitch,
+            speed: Mutex::new(MouseSpeed::Normal),
+            last_pos: Mutex::new((640, 360)),
+        }
+    }
+
+    pub fn set_speed(&self, speed: MouseSpeed) {
+        if let Ok(mut guard) = self.speed.lock() {
+            *guard = speed;
+        }
+    }
+
+    pub fn speed(&self) -> MouseSpeed {
+        self.speed.lock().map(|g| *g).unwrap_or_default()
+    }
+
+    fn ensure_not_aborted(&self) -> Result<(), String> {
+        if self.killswitch.is_aborted() {
+            let reason = self
+                .killswitch
+                .abort_reason()
+                .map(|r| r.description().to_string())
+                .unwrap_or_else(|| "Action aborted by kill switch".to_string());
+            return Err(reason);
+        }
+        Ok(())
     }
 
     fn new_enigo() -> Result<Enigo, String> {
-        Enigo::new(&Settings::default()).map_err(|e| format!("Failed to init Enigo: {e}"))
+        Enigo::new(&Settings::default()).map_err(|e| format!("Failed initializing input driver: {e}"))
     }
 
-    fn check_abort(&self) -> Result<(), String> {
-        if self.kill_switch.is_aborted() {
-            Err("Action aborted by kill switch".to_string())
-        } else {
-            Ok(())
-        }
-    }
-
-    /// Moves the cursor smoothly along an eased cubic Bezier curve to `(target_x, target_y)`.
-    pub fn move_mouse_smooth<F>(
-        &self,
-        target_x: i32,
-        target_y: i32,
-        speed: MouseSpeed,
-        mut on_step: F,
-    ) -> Result<(), String>
+    pub fn move_mouse_smooth<F>(&self, target_x: i32, target_y: i32, mut on_step: F) -> Result<(), String>
     where
         F: FnMut(i32, i32),
     {
-        self.check_abort()?;
+        self.ensure_not_aborted()?;
         let mut enigo = Self::new_enigo()?;
 
-        let (start_x, start_y) = enigo
+        let start = enigo
             .location()
-            .map_err(|e| format!("Failed to read cursor location: {e}"))?;
+            .ok()
+            .or_else(|| self.last_pos.lock().ok().map(|p| *p))
+            .unwrap_or((target_x, target_y));
 
-        // Prime expected position BEFORE arming human-override detection
-        self.kill_switch.set_expected_cursor(start_x, start_y);
-        self.kill_switch.set_agent_active(true);
-        let _guard = ActiveGuard(&self.kill_switch);
+        let speed = self.speed();
+        let steps = speed.step_count().max(1);
+        let delay = speed.step_delay();
 
-        let x0 = start_x as f64;
-        let y0 = start_y as f64;
-        let x3 = target_x as f64;
-        let y3 = target_y as f64;
+        self.killswitch.begin_agent_motion(start, (target_x, target_y));
 
-        let dx = x3 - x0;
-        let dy = y3 - y0;
-        let dist = (dx * dx + dy * dy).sqrt();
+        let result = (|| -> Result<(), String> {
+            for i in 1..=steps {
+                self.ensure_not_aborted()?;
+                let t = i as f64 / steps as f64;
+                // Smooth ease-in-out cubic curve
+                let eased = if t < 0.5 {
+                    4.0 * t * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                };
+                let px = (start.0 as f64 + (target_x - start.0) as f64 * eased).round() as i32;
+                let py = (start.1 as f64 + (target_y - start.1) as f64 * eased).round() as i32;
 
-        if dist < 2.0 {
-            return Ok(());
-        }
+                enigo
+                    .move_mouse(px, py, Coordinate::Abs)
+                    .map_err(|e| format!("Mouse move failed: {e}"))?;
+                on_step(px, py);
+                thread::sleep(delay);
+            }
+            if let Ok(mut guard) = self.last_pos.lock() {
+                *guard = (target_x, target_y);
+            }
+            Ok(())
+        })();
 
-        // Subtle perpendicular bow so cursor movement feels natural
-        let arc_offset = (dist * 0.08).clamp(12.0, 55.0);
-        let nx = -dy / dist;
-        let ny = dx / dist;
-
-        let x1 = x0 + dx * 0.30 + nx * arc_offset;
-        let y1 = y0 + dy * 0.30 + ny * arc_offset;
-        let x2 = x0 + dx * 0.72 + nx * (arc_offset * 0.5);
-        let y2 = y0 + dy * 0.72 + ny * (arc_offset * 0.5);
-
-        let total_ms = speed.duration_ms();
-        let steps = (total_ms / 8).max(12); // ~125 Hz smooth steps
-        let step_delay = Duration::from_millis(total_ms / steps);
-
-        for i in 1..=steps {
-            self.check_abort()?;
-
-            let raw_t = i as f64 / steps as f64;
-            // Smoothstep ease-in-out
-            let t = raw_t * raw_t * (3.0 - 2.0 * raw_t);
-            let omt = 1.0 - t;
-
-            let bx = omt.powi(3) * x0
-                + 3.0 * omt.powi(2) * t * x1
-                + 3.0 * omt * t.powi(2) * x2
-                + t.powi(3) * x3;
-            let by = omt.powi(3) * y0
-                + 3.0 * omt.powi(2) * t * y1
-                + 3.0 * omt * t.powi(2) * y2
-                + t.powi(3) * y3;
-
-            let px = bx.round() as i32;
-            let py = by.round() as i32;
-
-            self.kill_switch.set_expected_cursor(px, py);
-            enigo
-                .move_mouse(px, py, Coordinate::Abs)
-                .map_err(|e| format!("move_mouse failed: {e}"))?;
-
-            on_step(px, py);
-            thread::sleep(step_delay);
-        }
-
-        Ok(())
+        self.killswitch.end_agent_motion();
+        result
     }
 
-    pub fn click_at<F>(
-        &self,
-        x: i32,
-        y: i32,
-        button: ClickButton,
-        double_click: bool,
-        speed: MouseSpeed,
-        on_step: F,
-    ) -> Result<(), String>
+    pub fn click<F>(&self, x: i32, y: i32, button: Button, on_step: F) -> Result<(), String>
     where
         F: FnMut(i32, i32),
     {
-        self.move_mouse_smooth(x, y, speed, on_step)?;
-        self.check_abort()?;
-
+        self.move_mouse_smooth(x, y, on_step)?;
+        self.ensure_not_aborted()?;
         let mut enigo = Self::new_enigo()?;
-        let btn: Button = button.into();
         enigo
-            .button(btn, Direction::Click)
-            .map_err(|e| format!("click failed: {e}"))?;
-
-        if double_click {
-            thread::sleep(Duration::from_millis(70));
-            self.check_abort()?;
-            enigo
-                .button(btn, Direction::Click)
-                .map_err(|e| format!("double_click failed: {e}"))?;
-        }
-
-        Ok(())
+            .button(button, Direction::Click)
+            .map_err(|e| format!("Mouse click failed: {e}"))
     }
 
-    pub fn type_text(&self, text: &str, press_enter: bool) -> Result<(), String> {
-        self.check_abort()?;
+    pub fn double_click<F>(&self, x: i32, y: i32, on_step: F) -> Result<(), String>
+    where
+        F: FnMut(i32, i32),
+    {
+        self.move_mouse_smooth(x, y, on_step)?;
+        self.ensure_not_aborted()?;
+        let mut enigo = Self::new_enigo()?;
+        enigo
+            .button(Button::Left, Direction::Click)
+            .map_err(|e| format!("Double-click (1) failed: {e}"))?;
+        thread::sleep(Duration::from_millis(65));
+        self.ensure_not_aborted()?;
+        enigo
+            .button(Button::Left, Direction::Click)
+            .map_err(|e| format!("Double-click (2) failed: {e}"))
+    }
+
+    pub fn scroll(&self, clicks: i32) -> Result<(), String> {
+        self.ensure_not_aborted()?;
+        let mut enigo = Self::new_enigo()?;
+        enigo
+            .scroll(clicks, Axis::Vertical)
+            .map_err(|e| format!("Mouse scroll failed: {e}"))
+    }
+
+    pub fn type_text(&self, text: &str) -> Result<(), String> {
+        self.ensure_not_aborted()?;
         let mut enigo = Self::new_enigo()?;
         enigo
             .text(text)
-            .map_err(|e| format!("type_text failed: {e}"))?;
-
-        if press_enter {
-            self.check_abort()?;
-            enigo
-                .key(Key::Return, Direction::Click)
-                .map_err(|e| format!("enter key failed: {e}"))?;
-        }
-        Ok(())
+            .map_err(|e| format!("Typing text failed: {e}"))
     }
 
     pub fn press_hotkey(&self, keys: &[String]) -> Result<(), String> {
-        self.check_abort()?;
+        self.ensure_not_aborted()?;
         if keys.is_empty() {
-            return Ok(());
+            return Err("Hotkey list cannot be empty".to_string());
         }
 
         let parsed: Vec<Key> = keys
             .iter()
-            .map(|k| parse_key(k))
+            .map(|raw| parse_key(raw))
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut enigo = Self::new_enigo()?;
-        let (mods, trigger) = parsed.split_at(parsed.len() - 1);
-
-        let mut guard = ModifierGuard {
-            enigo: &mut enigo,
-            pressed: Vec::with_capacity(mods.len()),
-        };
-
-        for &m in mods {
-            self.check_abort()?;
-            guard
-                .enigo
-                .key(m, Direction::Press)
-                .map_err(|e| format!("hotkey press failed: {e}"))?;
-            guard.pressed.push(m);
+        for &k in &parsed {
+            enigo
+                .key(k, Direction::Press)
+                .map_err(|e| format!("Failed pressing key {k:?}: {e}"))?;
         }
-
-        self.check_abort()?;
-        guard
-            .enigo
-            .key(trigger[0], Direction::Click)
-            .map_err(|e| format!("hotkey trigger click failed: {e}"))
-    }
-
-    pub fn scroll(&self, delta_y: i32) -> Result<(), String> {
-        self.check_abort()?;
-        let mut enigo = Self::new_enigo()?;
-        enigo
-            .scroll(delta_y, Axis::Vertical)
-            .map_err(|e| format!("scroll failed: {e}"))
+        thread::sleep(Duration::from_millis(35));
+        for &k in parsed.iter().rev() {
+            let _ = enigo.key(k, Direction::Release);
+        }
+        Ok(())
     }
 }
 
 pub fn parse_key(raw: &str) -> Result<Key, String> {
-    match raw.trim().to_lowercase().as_str() {
-        "ctrl" | "control" => Ok(Key::Control),
-        "shift" => Ok(Key::Shift),
-        "alt" | "option" => Ok(Key::Alt),
-        "win" | "meta" | "cmd" | "super" => Ok(Key::Meta),
-        "enter" | "return" => Ok(Key::Return),
-        "esc" | "escape" => Ok(Key::Escape),
-        "tab" => Ok(Key::Tab),
-        "backspace" => Ok(Key::Backspace),
-        "delete" | "del" => Ok(Key::Delete),
-        "space" => Ok(Key::Space),
-        "up" | "arrowup" => Ok(Key::UpArrow),
-        "down" | "arrowdown" => Ok(Key::DownArrow),
-        "left" | "arrowleft" => Ok(Key::LeftArrow),
-        "right" | "arrowright" => Ok(Key::RightArrow),
-        "home" => Ok(Key::Home),
-        "end" => Ok(Key::End),
-        "pageup" | "pgup" => Ok(Key::PageUp),
-        "pagedown" | "pgdn" => Ok(Key::PageDown),
-        "capslock" => Ok(Key::CapsLock),
-        "f1" => Ok(Key::F1),
-        "f2" => Ok(Key::F2),
-        "f3" => Ok(Key::F3),
-        "f4" => Ok(Key::F4),
-        "f5" => Ok(Key::F5),
-        "f6" => Ok(Key::F6),
-        "f7" => Ok(Key::F7),
-        "f8" => Ok(Key::F8),
-        "f9" => Ok(Key::F9),
-        "f10" => Ok(Key::F10),
-        "f11" => Ok(Key::F11),
-        "f12" => Ok(Key::F12),
-        single if single.chars().count() == 1 => Ok(Key::Unicode(single.chars().next().unwrap())),
-        other => Err(format!("Unsupported hotkey token: '{other}'")),
-    }
+    let lower = raw.trim().to_ascii_lowercase();
+    let key = match lower.as_str() {
+        "ctrl" | "control" => Key::Control,
+        "shift" => Key::Shift,
+        "alt" | "option" => Key::Alt,
+        "meta" | "win" | "windows" | "cmd" | "command" | "super" => Key::Meta,
+        "enter" | "return" => Key::Return,
+        "esc" | "escape" => Key::Escape,
+        "tab" => Key::Tab,
+        "backspace" | "bksp" => Key::Backspace,
+        "delete" | "del" => Key::Delete,
+        "space" | "spacebar" => Key::Space,
+        "up" | "arrowup" => Key::UpArrow,
+        "down" | "arrowdown" => Key::DownArrow,
+        "left" | "arrowleft" => Key::LeftArrow,
+        "right" | "arrowright" => Key::RightArrow,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" | "pgup" => Key::PageUp,
+        "pagedown" | "pgdn" => Key::PageDown,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        other => {
+            let mut chars = other.chars();
+            match (chars.next(), chars.next()) {
+                (Some(ch), None) => Key::Unicode(ch),
+                _ => return Err(format!("Unsupported key name: '{raw}'")),
+            }
+        }
+    };
+    Ok(key)
 }
 
 #[cfg(test)]
@@ -301,12 +246,11 @@ mod tests {
     use enigo::Key;
 
     #[test]
-    fn parses_navigation_and_function_keys() {
-        assert!(matches!(parse_key("home"), Ok(Key::Home)));
-        assert!(matches!(parse_key("PageUp"), Ok(Key::PageUp)));
-        assert!(matches!(parse_key("arrowleft"), Ok(Key::LeftArrow)));
-        assert!(matches!(parse_key("f12"), Ok(Key::F12)));
-        assert!(matches!(parse_key("capslock"), Ok(Key::CapsLock)));
-        assert!(parse_key("f13").is_err());
+    fn parses_key_aliases_and_unicode() {
+        assert_eq!(parse_key("Control").unwrap(), Key::Control);
+        assert_eq!(parse_key("return").unwrap(), Key::Return);
+        assert_eq!(parse_key("del").unwrap(), Key::Delete);
+        assert_eq!(parse_key("c").unwrap(), Key::Unicode('c'));
+        assert!(parse_key("nonexistent_key").is_err());
     }
 }

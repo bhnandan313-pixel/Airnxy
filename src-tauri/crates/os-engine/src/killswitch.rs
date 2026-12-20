@@ -1,36 +1,66 @@
 use rdev::{listen, Event, EventType, Key};
-use serde::Serialize;
-use std::sync::{
-    atomic::{AtomicBool, AtomicI32, Ordering},
-    Arc,
-};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
-const DOUBLE_ESC_WINDOW_MS: u64 = 1000;
-const HUMAN_OVERRIDE_PX: f64 = 35.0;
+/// Generous corridor (physical px) around the agent's active mouse segment so
+/// DPI scaling differences and fast steps never self-abort Airnxy.
+const HUMAN_OVERRIDE_CORRIDOR_PX: f64 = 120.0;
+/// Grace window after an automated move finishes so queued synthetic events are ignored.
+const SYNTHETIC_GRACE_MS: u64 = 220;
+/// Require 2 consecutive out-of-corridor moves before declaring a human override.
+const REQUIRED_OVERRIDE_SAMPLES: u8 = 2;
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum KillReason {
-    DoubleEsc,
+pub enum AbortReason {
+    EscapeKey,
     HumanMouseOverride,
     ManualStop,
-    ListenerDied,
+    HotkeyStop,
 }
 
-struct KillSwitchInner {
-    aborted: AtomicBool,
-    agent_active: AtomicBool,
-    expected_x: AtomicI32,
-    expected_y: AtomicI32,
-    has_expected_pos: AtomicBool,
-    listener_alive: AtomicBool,
-    listener_failed: AtomicBool,
+impl AbortReason {
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::EscapeKey => "Stopped by Escape key",
+            Self::HumanMouseOverride => "Stopped because mouse was moved manually",
+            Self::ManualStop => "Stopped by user",
+            Self::HotkeyStop => "Stopped by emergency hotkey",
+        }
+    }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
+struct MotionCorridor {
+    from: (f64, f64),
+    to: (f64, f64),
+    in_flight: bool,
+    grace_until: Instant,
+    consecutive_outliers: u8,
+}
+
+impl Default for MotionCorridor {
+    fn default() -> Self {
+        Self {
+            from: (0.0, 0.0),
+            to: (0.0, 0.0),
+            in_flight: false,
+            grace_until: Instant::now(),
+            consecutive_outliers: 0,
+        }
+    }
+}
+
 pub struct KillSwitch {
-    inner: Arc<KillSwitchInner>,
+    aborted: AtomicBool,
+    agent_running: AtomicBool,
+    listener_started: AtomicBool,
+    reason: Mutex<Option<AbortReason>>,
+    motion: Mutex<MotionCorridor>,
+    dispatch_tx: Mutex<Option<mpsc::SyncSender<AbortReason>>>,
 }
 
 impl Default for KillSwitch {
@@ -42,155 +72,185 @@ impl Default for KillSwitch {
 impl KillSwitch {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(KillSwitchInner {
-                aborted: AtomicBool::new(false),
-                agent_active: AtomicBool::new(false),
-                expected_x: AtomicI32::new(0),
-                expected_y: AtomicI32::new(0),
-                has_expected_pos: AtomicBool::new(false),
-                listener_alive: AtomicBool::new(false),
-                listener_failed: AtomicBool::new(false),
-            }),
+            aborted: AtomicBool::new(false),
+            agent_running: AtomicBool::new(false),
+            listener_started: AtomicBool::new(false),
+            reason: Mutex::new(None),
+            motion: Mutex::new(MotionCorridor::default()),
+            dispatch_tx: Mutex::new(None),
         }
     }
 
-    /// Call before starting a new autonomous run.
+    pub fn set_agent_running(&self, running: bool) {
+        self.agent_running.store(running, Ordering::SeqCst);
+        if !running {
+            if let Ok(mut m) = self.motion.lock() {
+                m.in_flight = false;
+                m.consecutive_outliers = 0;
+            }
+        }
+    }
+
     pub fn reset(&self) {
-        if !self.inner.listener_failed.load(Ordering::SeqCst) {
-            self.inner.aborted.store(false, Ordering::SeqCst);
+        self.aborted.store(false, Ordering::SeqCst);
+        if let Ok(mut r) = self.reason.lock() {
+            *r = None;
         }
-    }
-
-    pub fn is_listener_healthy(&self) -> bool {
-        self.inner.listener_alive.load(Ordering::SeqCst)
-            && !self.inner.listener_failed.load(Ordering::SeqCst)
-    }
-
-    /// Immediately halts any running actuator loop.
-    pub fn trigger_abort(&self) {
-        self.inner.aborted.store(true, Ordering::SeqCst);
-        self.inner.agent_active.store(false, Ordering::SeqCst);
-        self.inner.has_expected_pos.store(false, Ordering::SeqCst);
+        if let Ok(mut m) = self.motion.lock() {
+            m.in_flight = false;
+            m.consecutive_outliers = 0;
+        }
     }
 
     pub fn is_aborted(&self) -> bool {
-        self.inner.aborted.load(Ordering::SeqCst)
-            || self.inner.listener_failed.load(Ordering::SeqCst)
+        self.aborted.load(Ordering::SeqCst)
     }
 
-    pub fn set_agent_active(&self, active: bool) {
-        self.inner.agent_active.store(active, Ordering::SeqCst);
-        if !active {
-            self.inner.has_expected_pos.store(false, Ordering::SeqCst);
+    pub fn abort_reason(&self) -> Option<AbortReason> {
+        self.reason.lock().ok().and_then(|r| r.clone())
+    }
+
+    pub fn begin_agent_motion(&self, from: (i32, i32), to: (i32, i32)) {
+        if let Ok(mut m) = self.motion.lock() {
+            m.from = (from.0 as f64, from.1 as f64);
+            m.to = (to.0 as f64, to.1 as f64);
+            m.in_flight = true;
+            m.grace_until = Instant::now() + Duration::from_millis(SYNTHETIC_GRACE_MS);
+            m.consecutive_outliers = 0;
         }
     }
 
-    pub fn is_agent_active(&self) -> bool {
-        self.inner.agent_active.load(Ordering::SeqCst)
+    pub fn end_agent_motion(&self) {
+        if let Ok(mut m) = self.motion.lock() {
+            m.in_flight = false;
+            m.grace_until = Instant::now() + Duration::from_millis(SYNTHETIC_GRACE_MS);
+            m.consecutive_outliers = 0;
+        }
     }
 
-    /// Records the cursor position Airnxy is about to move to so synthetic
-    /// movement doesn't trigger the human-override detector.
-    pub fn set_expected_cursor(&self, x: i32, y: i32) {
-        self.inner.expected_x.store(x, Ordering::SeqCst);
-        self.inner.expected_y.store(y, Ordering::SeqCst);
-        self.inner.has_expected_pos.store(true, Ordering::SeqCst);
-    }
-
-    /// Spawns the global Windows/macOS input hook on a background OS thread.
-    pub fn spawn_listener<F>(&self, on_trigger: F) -> Result<(), String>
-    where
-        F: Fn(KillReason) + Send + Sync + Clone + 'static,
-    {
-        let ks = self.clone();
-        ks.inner.listener_failed.store(false, Ordering::SeqCst);
-        ks.inner.listener_alive.store(true, Ordering::SeqCst);
-
-        std::thread::Builder::new()
-            .name("airnxy-killswitch-hook".to_string())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mut last_esc: Option<Instant> = None;
-                    let ks_cb = ks.clone();
-                    let on_trigger_cb = on_trigger.clone();
-
-                    let callback = move |event: Event| match event.event_type {
-                        EventType::KeyPress(Key::Escape) => {
-                            let now = Instant::now();
-                            if let Some(prev) = last_esc {
-                                if now.duration_since(prev)
-                                    <= Duration::from_millis(DOUBLE_ESC_WINDOW_MS)
-                                {
-                                    last_esc = None;
-                                    ks_cb.trigger_abort();
-                                    on_trigger_cb(KillReason::DoubleEsc);
-                                    return;
-                                }
-                            }
-                            last_esc = Some(now);
-                        }
-                        EventType::MouseMove { x, y }
-                            if ks_cb.is_agent_active()
-                                && ks_cb.inner.has_expected_pos.load(Ordering::SeqCst)
-                                && !ks_cb.is_aborted() =>
-                        {
-                            let ex = ks_cb.inner.expected_x.load(Ordering::SeqCst) as f64;
-                            let ey = ks_cb.inner.expected_y.load(Ordering::SeqCst) as f64;
-                            let dist = ((x - ex).powi(2) + (y - ey).powi(2)).sqrt();
-
-                            if dist > HUMAN_OVERRIDE_PX {
-                                ks_cb.trigger_abort();
-                                on_trigger_cb(KillReason::HumanMouseOverride);
-                            }
-                        }
-                        _ => {}
-                    };
-
-                    listen(callback)
-                }));
-
-                ks.inner.listener_alive.store(false, Ordering::SeqCst);
-                ks.inner.listener_failed.store(true, Ordering::SeqCst);
-                ks.trigger_abort();
-                on_trigger(KillReason::ListenerDied);
-
-                match outcome {
-                    Ok(Err(error)) => {
-                        eprintln!(
-                            "[os-engine] Critical: rdev listener exited with error: {error:?}"
-                        );
-                    }
-                    Err(_) => {
-                        eprintln!("[os-engine] Critical: rdev listener thread panicked");
-                    }
-                    Ok(Ok(())) => {
-                        eprintln!("[os-engine] Critical: rdev listener terminated unexpectedly");
-                    }
+    pub fn trigger(&self, reason: AbortReason) {
+        if self
+            .aborted
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            if let Ok(mut guard) = self.reason.lock() {
+                *guard = Some(reason.clone());
+            }
+            if let Ok(guard) = self.dispatch_tx.lock() {
+                if let Some(tx) = guard.as_ref() {
+                    let _ = tx.try_send(reason);
                 }
-            })
-            .map(|_| ())
-            .map_err(|error| {
-                self.inner.listener_alive.store(false, Ordering::SeqCst);
-                self.inner.listener_failed.store(true, Ordering::SeqCst);
-                self.trigger_abort();
-                format!("Failed to spawn killswitch thread: {error}")
-            })
+            }
+        }
     }
+
+    /// Starts the OS hook listener once. Callbacks run on a dedicated worker thread
+    /// (never inside the low-level OS input hook) to avoid Windows hook timeouts.
+    pub fn start_listener(self: &Arc<Self>, on_trigger: Arc<dyn Fn(AbortReason) + Send + Sync>) {
+        if self
+            .listener_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<AbortReason>(8);
+        if let Ok(mut guard) = self.dispatch_tx.lock() {
+            *guard = Some(tx);
+        }
+
+        // Dedicated callback worker — keeps OS hook latency near zero.
+        thread::spawn(move || {
+            while let Ok(reason) = rx.recv() {
+                on_trigger(reason);
+            }
+        });
+
+        let ks = Arc::clone(self);
+        thread::spawn(move || {
+            let callback = move |event: Event| {
+                if !ks.agent_running.load(Ordering::Relaxed) || ks.is_aborted() {
+                    return;
+                }
+                match event.event_type {
+                    EventType::KeyPress(Key::Escape) => {
+                        ks.trigger(AbortReason::EscapeKey);
+                    }
+                    EventType::MouseMove { x, y } => {
+                        ks.evaluate_mouse_move(x, y);
+                    }
+                    _ => {}
+                }
+            };
+
+            if let Err(err) = listen(callback) {
+                eprintln!("[os-engine] killswitch listener exited: {err:?}");
+            }
+        });
+    }
+
+    fn evaluate_mouse_move(&self, x: f64, y: f64) {
+        let Ok(mut m) = self.motion.lock() else {
+            return;
+        };
+
+        // Only detect human overrides while the agent is actively driving the mouse
+        // or immediately around an automated move (never during thinking/LLM waits).
+        if !m.in_flight {
+            return;
+        }
+
+        let dist = point_to_segment_distance((x, y), m.from, m.to);
+        if dist > HUMAN_OVERRIDE_CORRIDOR_PX && Instant::now() >= m.grace_until {
+            m.consecutive_outliers = m.consecutive_outliers.saturating_add(1);
+            if m.consecutive_outliers >= REQUIRED_OVERRIDE_SAMPLES {
+                m.in_flight = false;
+                drop(m);
+                self.trigger(AbortReason::HumanMouseOverride);
+            }
+        } else {
+            m.consecutive_outliers = 0;
+        }
+    }
+}
+
+pub fn point_to_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let dx = b.0 - a.0;
+    let dy = b.1 - a.1;
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= f64::EPSILON {
+        return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt();
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a.0 + t * dx;
+    let proj_y = a.1 + t * dy;
+    ((p.0 - proj_x).powi(2) + (p.1 - proj_y).powi(2)).sqrt()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::KillSwitch;
+    use super::{point_to_segment_distance, AbortReason, KillSwitch};
 
     #[test]
-    fn reset_works_when_listener_has_not_been_started() {
-        let kill_switch = KillSwitch::new();
-        kill_switch.trigger_abort();
-        assert!(kill_switch.is_aborted());
+    fn corridor_distance_allows_points_along_fast_trajectory() {
+        let d_on_line = point_to_segment_distance((500.0, 500.0), (100.0, 100.0), (900.0, 900.0));
+        assert!(d_on_line < 1.0);
 
-        kill_switch.reset();
+        let d_off_line = point_to_segment_distance((500.0, 100.0), (100.0, 500.0), (900.0, 500.0));
+        assert!((d_off_line - 400.0).abs() < 0.01);
+    }
 
-        assert!(!kill_switch.is_aborted());
-        assert!(!kill_switch.is_listener_healthy());
+    #[test]
+    fn killswitch_trigger_and_reset_work() {
+        let ks = KillSwitch::new();
+        assert!(!ks.is_aborted());
+        ks.trigger(AbortReason::EscapeKey);
+        assert!(ks.is_aborted());
+        assert_eq!(ks.abort_reason(), Some(AbortReason::EscapeKey));
+        ks.reset();
+        assert!(!ks.is_aborted());
+        assert_eq!(ks.abort_reason(), None);
     }
 }

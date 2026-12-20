@@ -1,623 +1,426 @@
-use os_engine::ClickButton;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AgentMode {
-    /// Draws arrows, circles, and notes on the overlay; OS actions are blocked.
-    #[default]
-    Guide,
-    /// Full autonomous mouse & keyboard control (gated by 2-Tier Safeguards).
-    Act,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "tool", content = "args", rename_all = "snake_case")]
-pub enum AgentToolCall {
-    // --- Perception (Path B) ---
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum ToolAction {
+    // Perception
+    InspectUiTree,
     LocateOnScreen {
         query: String,
         #[serde(default)]
         zoom_precision: bool,
     },
 
-    // --- Overlay / Teach Tools ---
-    DrawArrowNote {
-        x: f32,
-        y: f32,
-        text: String,
-        #[serde(default = "default_accent_color")]
-        color: String,
-        #[serde(default = "default_bg_color")]
-        bg_color: String,
-        #[serde(default = "default_duration_sec")]
-        duration_sec: u32,
-    },
-    DrawCircle {
-        x: f32,
-        y: f32,
-        #[serde(default = "default_circle_radius")]
-        radius: f32,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default = "default_accent_color")]
-        color: String,
-    },
-    ShowToastText {
-        text: String,
-        #[serde(default = "default_text_color")]
-        color: String,
-        #[serde(default = "default_bg_color")]
-        bg_color: String,
-    },
-    ClearOverlay,
-
-    // --- Desktop Action Tools (Act Mode + 2-Tier Safeguards) ---
+    // Desktop OS Actions (Act mode)
     Click {
-        x: f32,
-        y: f32,
-        #[serde(default = "default_click_button")]
-        button: ClickButton,
+        norm_x: f32,
+        norm_y: f32,
         #[serde(default)]
-        double_click: bool,
-        /// Optional description of the UI target to aid Tier-1 safeguard checks.
+        label: String,
+    },
+    DoubleClick {
+        norm_x: f32,
+        norm_y: f32,
         #[serde(default)]
-        target_label: Option<String>,
+        label: String,
+    },
+    RightClick {
+        norm_x: f32,
+        norm_y: f32,
+        #[serde(default)]
+        label: String,
     },
     TypeText {
         text: String,
-        #[serde(default)]
-        press_enter: bool,
-    },
-    ReadUiTree {
-        #[serde(default)]
-        window_title: Option<String>,
-    },
-    BrowserSnapshot {
-        #[serde(default)]
-        delta: bool,
-    },
-    BrowserOpen {
-        url: String,
-    },
-    BrowserClick {
-        #[serde(alias = "selector")]
-        element_ref: String,
-        #[serde(default)]
-        target_label: Option<String>,
-    },
-    BrowserFill {
-        #[serde(alias = "selector")]
-        element_ref: String,
-        value: String,
-        #[serde(default)]
-        target_label: Option<String>,
-    },
-    BrowserAuthLogin {
-        #[serde(alias = "profile_name")]
-        profile: String,
-    },
-    ClickUiElement {
-        element_id: usize,
-        #[serde(default)]
-        double_click: bool,
-        #[serde(default = "default_true")]
-        prefer_semantic: bool,
-    },
-    SetUiText {
-        element_id: usize,
-        text: String,
-        #[serde(default)]
-        press_enter: bool,
     },
     PressHotkey {
         keys: Vec<String>,
     },
     Scroll {
-        x: f32,
-        y: f32,
-        delta_y: i32,
+        clicks: i32,
     },
-    Wait {
+    ClickUiElement {
+        runtime_id: String,
+        #[serde(default)]
+        label: String,
+    },
+    SetUiText {
+        runtime_id: String,
+        text: String,
+        #[serde(default)]
+        label: String,
+    },
+
+    // Overlay Callouts (Guide & Act)
+    ShowArrowNote {
+        norm_x: f32,
+        norm_y: f32,
+        text: String,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    ShowCircleHighlight {
+        norm_x: f32,
+        norm_y: f32,
+        #[serde(default = "default_radius")]
+        radius_px: f32,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    ShowToast {
+        text: String,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    ClearOverlays,
+
+    // Vercel Labs agent-browser MCP tools
+    BrowserOpen {
+        url: String,
+    },
+    BrowserSnapshot {
+        #[serde(default = "default_true")]
+        interactive: bool,
+    },
+    BrowserClick {
+        ref_id: String,
+        #[serde(default)]
+        label: String,
+    },
+    BrowserFill {
+        ref_id: String,
+        value: String,
+        #[serde(default)]
+        label: String,
+    },
+    BrowserPress {
+        key: String,
+    },
+    BrowserScroll {
+        direction: String,
+        #[serde(default = "default_scroll_px")]
+        pixels: i32,
+    },
+    BrowserTabs {
+        action: String,
+        #[serde(default)]
+        target: Option<String>,
+    },
+    BrowserBack,
+    BrowserWait {
+        #[serde(default = "default_wait_ms")]
         ms: u64,
     },
 }
 
-fn default_accent_color() -> String {
-    "#38BDF8".to_string()
-}
-fn default_text_color() -> String {
-    "#F8FAFC".to_string()
-}
-fn default_bg_color() -> String {
-    "#0F172A".to_string()
-}
-fn default_duration_sec() -> u32 {
-    8
-}
-fn default_circle_radius() -> f32 {
-    28.0
-}
-fn default_click_button() -> ClickButton {
-    ClickButton::Left
+fn default_radius() -> f32 {
+    38.0
 }
 fn default_true() -> bool {
     true
 }
-
-/// Overlay drawing directives pushed to Window 2 (`overlay`).
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum OverlayCommand {
-    ArrowNote {
-        id: String,
-        norm_x: f32,
-        norm_y: f32,
-        text: String,
-        color: String,
-        bg_color: String,
-        duration_sec: u32,
-    },
-    Circle {
-        id: String,
-        norm_x: f32,
-        norm_y: f32,
-        radius: f32,
-        label: Option<String>,
-        color: String,
-    },
-    RefBadge {
-        id: String,
-        norm_x: f32,
-        norm_y: f32,
-        ref_id: String,
-        label: String,
-        color: String,
-    },
-    Toast {
-        id: String,
-        text: String,
-        color: String,
-        bg_color: String,
-    },
-    Clear,
+fn default_scroll_px() -> i32 {
+    500
+}
+fn default_wait_ms() -> u64 {
+    1000
 }
 
-/// Tier-2 Human-in-the-Loop approval prompt sent to Window 1 (`hud`).
-#[derive(Debug, Clone, Serialize)]
-pub struct ApprovalRequest {
-    pub request_id: String,
-    pub action_summary: String,
-    pub reason: String,
-    pub risk_level: String,
-    pub norm_x: Option<f32>,
-    pub norm_y: Option<f32>,
+pub fn parse_tool_call(name: &str, raw_args: &str) -> Result<ToolAction, String> {
+    let mut obj: serde_json::Map<String, Value> = if raw_args.trim().is_empty() {
+        serde_json::Map::new()
+    } else {
+        serde_json::from_str(raw_args)
+            .map_err(|e| format!("Invalid JSON arguments for tool `{name}`: {e}"))?
+    };
+    obj.insert("tool".to_string(), Value::String(name.to_string()));
+    serde_json::from_value(Value::Object(obj))
+        .map_err(|e| format!("Failed parsing arguments for tool `{name}`: {e}"))
 }
 
-/// Real-time events emitted by the agent loop to Tauri / React.
-#[derive(Debug, Clone, Serialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AgentEvent {
-    Status {
-        stage: String,
-        message: String,
-    },
-    Overlay(OverlayCommand),
-    GhostCursor {
-        x: i32,
-        y: i32,
-    },
-    ApprovalRequired(ApprovalRequest),
-    AssistantMessage {
-        text: String,
-    },
-    RouteChanged {
-        mode: String, // "browser" | "copilot" | "hybrid" | "vision_fallback"
-        target_app: String,
-        latency_ms: u64,
-        active_ref_count: usize,
-    },
-    Aborted {
-        reason: String,
-    },
-    Error {
-        message: String,
-    },
-    Done,
-}
-
-impl AgentToolCall {
-    pub fn parse(name: &str, raw_args: &str) -> Result<Self, String> {
-        let args_val: Value = if raw_args.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(raw_args)
-                .map_err(|e| format!("Invalid JSON arguments for tool '{name}': {e}"))?
-        };
-        let canonical_name = match name {
-            "browser_click_ref" => "browser_click",
-            "browser_fill_ref" => "browser_fill",
-            other => other,
-        };
-
-        let tagged = match canonical_name {
-            "clear_overlay" => json!({ "tool": "clear_overlay" }),
-            other => json!({ "tool": other, "args": args_val }),
-        };
-
-        serde_json::from_value(tagged)
-            .map_err(|e| format!("Failed to deserialize tool '{name}': {e}"))
-    }
-
-    pub fn is_desktop_action(&self) -> bool {
-        matches!(
-            self,
-            Self::Click { .. }
-                | Self::TypeText { .. }
-                | Self::ClickUiElement { .. }
-                | Self::SetUiText { .. }
-                | Self::PressHotkey { .. }
-                | Self::Scroll { .. }
-                | Self::BrowserOpen { .. }
-                | Self::BrowserClick { .. }
-                | Self::BrowserFill { .. }
-                | Self::BrowserAuthLogin { .. }
-        )
-    }
-}
-
-/// OpenAI / OpenRouter tool definitions sent to the brain model.
-/// In `Guide` mode, desktop control tools are withheld from the schema entirely.
-pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
+pub fn tool_definitions(is_act_mode: bool) -> Vec<Value> {
     let mut tools = vec![
-        json!({
-            "type": "function",
-            "function": {
-                "name": "locate_on_screen",
-                "description": "Uses live-screen vision to find exact normalized [0..1000] coordinates for visual targets not exposed by read_ui_tree, such as icons, canvas controls, or game UI.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": { "type": "string", "description": "Specific visual description of the target UI element (e.g. 'Settings gear icon at bottom-left of VS Code')." },
-                        "zoom_precision": { "type": "boolean", "description": "Set true for tiny icons or dense toolbars (Excel, VS Code, Photoshop) to trigger a 2x zoom refinement." }
-                    },
-                    "required": ["query"]
+        fn_schema(
+            "inspect_ui_tree",
+            "Read interactive controls (buttons, inputs, menus) from the active Windows application via UI Automation.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        fn_schema(
+            "locate_on_screen",
+            "Visually locate a UI element on screen using the vision model when UIA or browser refs are unavailable. Returns normalized [0..1000] coordinates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Description of the target button, icon, or input." },
+                    "zoom_precision": { "type": "boolean", "description": "Set true for small icons/buttons requiring 2x zoom refinement." }
+                },
+                "required": ["query"]
+            }),
+        ),
+        fn_schema(
+            "show_arrow_note",
+            "Draw a visual arrow and note on the transparent overlay pointing at [norm_x, norm_y] in 0..1000 coordinates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "norm_x": { "type": "number" },
+                    "norm_y": { "type": "number" },
+                    "text": { "type": "string" },
+                    "ttl_ms": { "type": "integer" }
+                },
+                "required": ["norm_x", "norm_y", "text"]
+            }),
+        ),
+        fn_schema(
+            "show_circle_highlight",
+            "Draw a glowing circle highlight on the transparent overlay around [norm_x, norm_y] in 0..1000 coordinates.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "norm_x": { "type": "number" },
+                    "norm_y": { "type": "number" },
+                    "radius_px": { "type": "number" },
+                    "label": { "type": "string" },
+                    "ttl_ms": { "type": "integer" }
+                },
+                "required": ["norm_x", "norm_y"]
+            }),
+        ),
+        fn_schema(
+            "show_toast",
+            "Show a concise status banner at the top of the screen overlay.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "ttl_ms": { "type": "integer" }
+                },
+                "required": ["text"]
+            }),
+        ),
+        fn_schema(
+            "clear_overlays",
+            "Remove all active overlay callouts and highlights.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        fn_schema(
+            "browser_snapshot",
+            "Read the current webpage accessibility snapshot with interactive element refs (e.g., e1, e2) via Vercel Labs agent-browser.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "interactive": { "type": "boolean", "default": true }
                 }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "draw_arrow_note",
-                "description": "Draws an animated arrow pointing to normalized screen coordinates (x, y) in [0..1000] with a live typewriter note beside it.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "x": { "type": "number", "description": "Normalized X coordinate in 0..1000." },
-                        "y": { "type": "number", "description": "Normalized Y coordinate in 0..1000." },
-                        "text": { "type": "string", "description": "Short, clear instruction shown beside the arrow." },
-                        "color": { "type": "string", "description": "Hex accent color for arrow and border (default #38BDF8)." },
-                        "bg_color": { "type": "string", "description": "Hex background color for note pill (default #0F172A)." },
-                        "duration_sec": { "type": "integer", "description": "Seconds to keep the callout visible (default 8)." }
-                    },
-                    "required": ["x", "y", "text"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "draw_circle",
-                "description": "Draws a hand-drawn style animated highlight circle around a target at normalized (x, y) in [0..1000].",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "x": { "type": "number" },
-                        "y": { "type": "number" },
-                        "radius": { "type": "number", "description": "Circle radius in pixels (default 28)." },
-                        "label": { "type": "string", "description": "Optional short tag near the circle." },
-                        "color": { "type": "string", "description": "Hex stroke color (default #38BDF8)." }
-                    },
-                    "required": ["x", "y"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "show_toast_text",
-                "description": "Shows a clean floating guidance message on the overlay without pointing to a specific button.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "text": { "type": "string" },
-                        "color": { "type": "string" },
-                        "bg_color": { "type": "string" }
-                    },
-                    "required": ["text"]
-                }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "clear_overlay",
-                "description": "Erases all current arrows, circles, and notes from the transparent overlay.",
-                "parameters": { "type": "object", "properties": {} }
-            }
-        }),
-        json!({
-            "type": "function",
-            "function": {
-                "name": "wait",
-                "description": "Pauses for a short duration in milliseconds (max 5000ms) while an app or menu finishes loading.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "ms": { "type": "integer" }
-                    },
-                    "required": ["ms"]
-                }
-            }
-        }),
+            }),
+        ),
     ];
 
-    tools.push(json!({
-        "type": "function",
-        "function": {
-            "name": "read_ui_tree",
-            "description": "Reads the active Windows application's interactive UI elements as a compact text map. Call again after navigation or UI changes; element IDs only apply to the latest snapshot.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "window_title": { "type": "string", "description": "Optional case-insensitive window title substring to inspect." }
-                }
-            }
-        }
-    }));
-
-    tools.push(json!({
-        "type": "function",
-        "function": {
-            "name": "browser_snapshot",
-            "description": "Reads the active browser page's interactive accessibility tree. Use delta=true after the first snapshot to retrieve changes only.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "delta": { "type": "boolean" }
-                }
-            }
-        }
-    }));
-
-    if mode == AgentMode::Act {
-        tools.extend([
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "browser_open",
-                    "description": "Opens a URL in the connected browser. The browser sidecar's domain restrictions still apply.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": { "url": { "type": "string" } },
-                        "required": ["url"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "browser_click",
-                    "description": "Clicks an interactive browser element from the latest browser_snapshot.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "element_ref": { "type": "string", "description": "Semantic ref from the latest browser_snapshot, e.g. @e1. Must exist in the most recent snapshot." },
-                            "target_label": { "type": "string", "description": "Accessible name of the target." }
-                        },
-                        "required": ["element_ref"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "browser_fill",
-                    "description": "Fills an interactive browser input reference.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "element_ref": { "type": "string", "description": "Semantic ref from the latest browser_snapshot, e.g. @e1. Must exist in the most recent snapshot." },
-                            "value": { "type": "string" },
-                            "target_label": { "type": "string", "description": "Accessible name of the target." }
-                        },
-                        "required": ["element_ref", "value"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "browser_auth_login",
-                    "description": "Uses a named local saved-credential profile on the current login page. Credentials are never returned to the model.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "profile": { "type": "string", "description": "Saved agent-browser auth profile name." }
-                        },
-                        "required": ["profile"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "click",
-                    "description": "Smoothly moves the mouse to normalized (x, y) in [0..1000] and clicks.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
-                            "button": { "type": "string", "enum": ["left", "right", "middle"] },
-                            "double_click": { "type": "boolean" },
-                            "target_label": { "type": "string", "description": "Name of the button or element being clicked (required for safety auditing)." }
-                        },
-                        "required": ["x", "y", "target_label"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "type_text",
-                    "description": "Types text into the currently focused input or editor.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "text": { "type": "string" },
-                            "press_enter": { "type": "boolean" }
-                        },
-                        "required": ["text"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "press_hotkey",
-                    "description": "Presses a keyboard shortcut such as ['ctrl', 's'] or ['win', 'r'].",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "keys": {
-                                "type": "array",
-                                "items": { "type": "string" }
-                            }
-                        },
-                        "required": ["keys"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "scroll",
-                    "description": "Moves cursor to normalized (x, y) and scrolls vertically (positive = down, negative = up).",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" },
-                            "delta_y": { "type": "integer" }
-                        },
-                        "required": ["x", "y", "delta_y"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "click_ui_element",
-                    "description": "Clicks an element ID from the latest read_ui_tree result, preferring native UI Automation patterns when available.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "element_id": { "type": "integer" },
-                            "double_click": { "type": "boolean" },
-                            "prefer_semantic": { "type": "boolean", "description": "Try UI Automation Invoke/Toggle/Select before a mouse click (default true)." }
-                        },
-                        "required": ["element_id"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "set_ui_text",
-                    "description": "Sets text in an input element from the latest read_ui_tree result, using UI Automation ValuePattern where supported.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "element_id": { "type": "integer" },
-                            "text": { "type": "string" },
-                            "press_enter": { "type": "boolean" }
-                        },
-                        "required": ["element_id", "text"]
-                    }
-                }
-            }),
+    if is_act_mode {
+        tools.extend(vec![
+            fn_schema(
+                "browser_open",
+                "Navigate the browser to a URL via agent-browser and return the interactive snapshot.",
+                json!({
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }),
+            ),
+            fn_schema(
+                "browser_click",
+                "Click a webpage element by its agent-browser ref (e.g. 'e12' or '@e12').",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ref_id": { "type": "string" },
+                        "label": { "type": "string", "description": "Human-readable label of the element." }
+                    },
+                    "required": ["ref_id"]
+                }),
+            ),
+            fn_schema(
+                "browser_fill",
+                "Fill text into a webpage input by its agent-browser ref.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "ref_id": { "type": "string" },
+                        "value": { "type": "string" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["ref_id", "value"]
+                }),
+            ),
+            fn_schema(
+                "browser_press",
+                "Press a keyboard key in the active browser page (e.g. 'Enter', 'Tab', 'Escape').",
+                json!({
+                    "type": "object",
+                    "properties": { "key": { "type": "string" } },
+                    "required": ["key"]
+                }),
+            ),
+            fn_schema(
+                "browser_scroll",
+                "Scroll the active webpage 'up' or 'down'.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "direction": { "type": "string", "enum": ["up", "down"] },
+                        "pixels": { "type": "integer", "default": 500 }
+                    },
+                    "required": ["direction"]
+                }),
+            ),
+            fn_schema(
+                "browser_tabs",
+                "Manage browser tabs via agent-browser: action is 'list', 'new', 'switch', or 'close'.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "new", "switch", "close"] },
+                        "target": { "type": "string", "description": "URL for 'new' or tab index/id for 'switch'/'close'." }
+                    },
+                    "required": ["action"]
+                }),
+            ),
+            fn_schema(
+                "browser_back",
+                "Navigate back in browser history.",
+                json!({ "type": "object", "properties": {} }),
+            ),
+            fn_schema(
+                "browser_wait",
+                "Wait briefly for page loads or animations (milliseconds, max 5000).",
+                json!({
+                    "type": "object",
+                    "properties": { "ms": { "type": "integer", "default": 1000 } }
+                }),
+            ),
+            fn_schema(
+                "click_ui_element",
+                "Invoke/click a native Windows UI element by runtime_id returned from inspect_ui_tree.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "runtime_id": { "type": "string" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["runtime_id"]
+                }),
+            ),
+            fn_schema(
+                "set_ui_text",
+                "Set text inside a native Windows UI input by runtime_id returned from inspect_ui_tree.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "runtime_id": { "type": "string" },
+                        "text": { "type": "string" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["runtime_id", "text"]
+                }),
+            ),
+            fn_schema(
+                "click",
+                "Move the cursor and left-click normalized [0..1000] screen coordinates.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "norm_x": { "type": "number" },
+                        "norm_y": { "type": "number" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["norm_x", "norm_y"]
+                }),
+            ),
+            fn_schema(
+                "double_click",
+                "Move the cursor and double-click normalized [0..1000] screen coordinates.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "norm_x": { "type": "number" },
+                        "norm_y": { "type": "number" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["norm_x", "norm_y"]
+                }),
+            ),
+            fn_schema(
+                "right_click",
+                "Move the cursor and right-click normalized [0..1000] screen coordinates.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "norm_x": { "type": "number" },
+                        "norm_y": { "type": "number" },
+                        "label": { "type": "string" }
+                    },
+                    "required": ["norm_x", "norm_y"]
+                }),
+            ),
+            fn_schema(
+                "type_text",
+                "Type text at the currently focused OS cursor.",
+                json!({
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"]
+                }),
+            ),
+            fn_schema(
+                "press_hotkey",
+                "Press a keyboard shortcut combination (e.g. ['ctrl', 'c']).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "keys": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["keys"]
+                }),
+            ),
+            fn_schema(
+                "scroll",
+                "Scroll vertically at the current cursor position (negative = down, positive = up).",
+                json!({
+                    "type": "object",
+                    "properties": { "clicks": { "type": "integer" } },
+                    "required": ["clicks"]
+                }),
+            ),
         ]);
     }
 
     tools
 }
 
+fn fn_schema(name: &str, description: &str, parameters: Value) -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": parameters
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{tool_definitions, AgentMode, AgentToolCall};
-    use serde_json::Value;
-
-    fn has_tool(tools: &[Value], name: &str) -> bool {
-        tools.iter().any(|tool| {
-            tool["function"]["name"]
-                .as_str()
-                .is_some_and(|tool_name| tool_name == name)
-        })
-    }
+    use super::{parse_tool_call, tool_definitions, ToolAction};
 
     #[test]
-    fn ui_tree_is_available_in_both_modes_but_actions_only_in_act_mode() {
-        let guide_tools = tool_definitions(AgentMode::Guide);
-        assert!(has_tool(&guide_tools, "read_ui_tree"));
-        assert!(has_tool(&guide_tools, "browser_snapshot"));
-        assert!(!has_tool(&guide_tools, "browser_click_ref"));
-        assert!(!has_tool(&guide_tools, "click_ui_element"));
-        assert!(!has_tool(&guide_tools, "set_ui_text"));
+    fn parses_browser_and_os_tool_calls() {
+        let click = parse_tool_call("browser_click", r#"{"ref_id":"e12","label":"Sign in"}"#).unwrap();
+        assert!(matches!(click, ToolAction::BrowserClick { ref_id, .. } if ref_id == "e12"));
 
-        let act_tools = tool_definitions(AgentMode::Act);
-        assert!(has_tool(&act_tools, "read_ui_tree"));
-        assert!(has_tool(&act_tools, "browser_click"));
-        assert!(!has_tool(&act_tools, "browser_click_ref"));
-        assert!(has_tool(&act_tools, "browser_auth_login"));
-        assert!(has_tool(&act_tools, "click_ui_element"));
-        assert!(has_tool(&act_tools, "set_ui_text"));
-    }
-
-    #[test]
-    fn legacy_browser_click_names_parse_canonically() {
-        assert!(matches!(
-            AgentToolCall::parse("browser_click_ref", r#"{"selector":"@e1","target_label":"Submit"}"#)
-                .unwrap(),
-            AgentToolCall::BrowserClick { element_ref, .. } if element_ref == "@e1"
-        ));
-        assert!(matches!(
-            AgentToolCall::parse("browser_fill_ref", r#"{"selector":"@e2","value":"hello"}"#)
-                .unwrap(),
-            AgentToolCall::BrowserFill { element_ref, value, .. }
-                if element_ref == "@e2" && value == "hello"
-        ));
-    }
-
-    #[test]
-    fn ui_actions_are_desktop_actions_and_semantic_click_defaults_true() {
-        let click = AgentToolCall::parse("click_ui_element", r#"{"element_id":1}"#).unwrap();
-        assert!(click.is_desktop_action());
-        assert!(matches!(
-            click,
-            AgentToolCall::ClickUiElement {
-                prefer_semantic: true,
-                ..
-            }
-        ));
-
-        let set_text =
-            AgentToolCall::parse("set_ui_text", r#"{"element_id":1,"text":"hello"}"#).unwrap();
-        assert!(set_text.is_desktop_action());
-
-        let auth_login =
-            AgentToolCall::parse("browser_auth_login", r#"{"profile_name":"work"}"#).unwrap();
-        assert!(auth_login.is_desktop_action());
+        let guide_tools = tool_definitions(false);
+        let act_tools = tool_definitions(true);
+        assert!(act_tools.len() > guide_tools.len());
     }
 }

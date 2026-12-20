@@ -1,16 +1,16 @@
 [package]
 name = "os-engine"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-xcap = "0.0.14"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-enigo = "0.2"
-rdev = "0.5"
 base64 = "0.22"
+enigo = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rdev = "0.5"
 serde = { version = "1", features = ["derive"] }
+xcap = "0.0.14"
 
 [target.'cfg(windows)'.dependencies]
-uiautomation = { version = "0.26", features = ["pattern", "control"] }
-windows-sys = { version = "0.59", features = ["Win32_System_Com"] }
+uiautomation = "0.18"
+windows-sys = { version = "0.59", features = ["Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }

@@ -1,5 +1,9 @@
 pub mod grounding;
-pub mod openrouter;
+pub mod router;
 
-pub use grounding::{GroundedElement, GroundingResult};
-pub use openrouter::{VisionModel, VisionRouter, VisionRouterConfig, VisionSettings, VisionTier};
+pub use grounding::{
+    apply_coordinate_grid, crop_zoom_region, extract_json_object, jpeg_to_data_url,
+    norm_to_screen_px, to_grounded_element, CropWindow, GroundedElement, GroundingResult,
+    RawUiElement, RawVisionResponse,
+};
+pub use router::VisionRouter;
