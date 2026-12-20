@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
+  ArrowDown,
   ArrowUpRight,
   Circle,
   Eraser,
@@ -394,29 +395,38 @@ export function HudApp() {
   return (
     <div className="flex h-full w-full flex-col items-center p-2 select-none">
       {/* Main Floating Skydive Pill */}
-      <div className="w-full max-w-[630px] rounded-2xl border border-slate-700/80 bg-slate-950/92 px-3 py-2 text-slate-100 shadow-[0_14px_40px_rgba(0,0,0,0.6)] backdrop-blur-xl">
+      <div
+        className={`skydive-glass relative w-full max-w-[630px] overflow-hidden rounded-3xl px-3.5 py-2.5 text-slate-100 ${
+          agentRunning ? 'skydive-running' : ''
+        }`}
+      >
+        {/* Skydive gradient hairline across the top of the pill */}
+        <div className="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-cyan-300/70 to-transparent" />
         <div className="flex items-center gap-2">
           {/* Drag handle (lets you slide the pill anywhere on screen) */}
           <div
             data-tauri-drag-region
             title="Drag Skydive pill"
-            className="flex cursor-grab items-center gap-1.5 rounded-lg px-1.5 py-1 text-slate-400 hover:bg-slate-800/70 hover:text-cyan-300 active:cursor-grabbing"
+            className="group flex cursor-grab items-center gap-2 rounded-full py-1 pl-1 pr-2 text-slate-400 transition hover:bg-white/5 active:cursor-grabbing"
           >
-            <GripHorizontal className="pointer-events-none h-4 w-4" />
-            <span className="pointer-events-none text-[11px] font-bold tracking-wider text-cyan-400">
+            <GripHorizontal className="pointer-events-none h-3.5 w-3.5 text-slate-500 transition group-hover:text-cyan-300" />
+            <span className="pointer-events-none flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-cyan-300 via-sky-400 to-violet-500 shadow-[0_0_16px_rgba(56,189,248,0.55)] ring-1 ring-white/40">
+              <ArrowDown className="h-3.5 w-3.5 text-white" strokeWidth={3} />
+            </span>
+            <span className="skydive-wordmark pointer-events-none text-[12px] font-extrabold tracking-[0.22em]">
               SKYDIVE
             </span>
           </div>
 
           {/* Guide vs Act Mode Toggle */}
-          <div className="flex rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 text-[11px] font-medium">
+          <div className="flex rounded-full border border-white/10 bg-white/[0.04] p-0.5 text-[11px] font-semibold shadow-inner">
             <button
               type="button"
               onClick={() => setMode('guide')}
-              className={`flex items-center gap-1 rounded-md px-2 py-0.5 transition ${
+              className={`flex items-center gap-1 rounded-full px-2.5 py-1 transition-all ${
                 mode === 'guide'
-                  ? 'bg-cyan-500/20 text-cyan-300'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-gradient-to-r from-cyan-400/80 to-sky-500/80 text-white shadow-[0_0_14px_rgba(56,189,248,0.5)]'
+                  : 'text-slate-400 hover:text-cyan-100'
               }`}
             >
               <Sparkles className="h-3 w-3" />
@@ -425,10 +435,10 @@ export function HudApp() {
             <button
               type="button"
               onClick={() => setMode('act')}
-              className={`flex items-center gap-1 rounded-md px-2 py-0.5 transition ${
+              className={`flex items-center gap-1 rounded-full px-2.5 py-1 transition-all ${
                 mode === 'act'
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'text-slate-400 hover:text-slate-200'
+                  ? 'bg-gradient-to-r from-violet-500/80 to-fuchsia-500/80 text-white shadow-[0_0_14px_rgba(167,139,250,0.5)]'
+                  : 'text-slate-400 hover:text-violet-100'
               }`}
             >
               <MousePointerClick className="h-3 w-3" />
@@ -448,13 +458,13 @@ export function HudApp() {
                   ? 'Ask Skydive to point & guide on screen…'
                   : 'Ask Skydive to act on your desktop…'
               }
-              className="w-full rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-cyan-500/70"
+              className="w-full rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs text-white shadow-inner backdrop-blur-md transition placeholder:text-slate-500 focus:border-cyan-300/60 focus:shadow-[0_0_18px_rgba(34,211,238,0.25)] focus:outline-none"
             />
             <button
               type="submit"
               title="Run Skydive agent"
               disabled={agentRunning}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-cyan-500 text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-cyan-300 to-sky-500 text-slate-950 shadow-[0_0_18px_rgba(34,211,238,0.45)] ring-1 ring-white/30 transition hover:scale-105 hover:from-cyan-200 hover:to-sky-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:scale-100"
             >
               <Send className="h-3.5 w-3.5" />
             </button>
@@ -463,7 +473,7 @@ export function HudApp() {
               onClick={handleStop}
               title="Stop agent actions"
               disabled={!agentRunning}
-              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-rose-500/60 text-rose-300 transition hover:bg-rose-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-rose-400/40 bg-rose-500/10 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.15)] transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-35"
             >
               <Square className="h-3 w-3 fill-current" />
             </button>
@@ -474,10 +484,10 @@ export function HudApp() {
             type="button"
             onClick={() => setShowSettings((v) => !v)}
             title="Overlay colors & mouse speed"
-            className={`rounded-lg p-1.5 transition ${
+            className={`rounded-full border p-2 transition ${
               showSettings
-                ? 'bg-slate-800 text-cyan-300'
-                : 'text-slate-400 hover:bg-slate-800/70 hover:text-slate-200'
+                ? 'border-cyan-300/40 bg-cyan-400/15 text-cyan-200 shadow-[0_0_14px_rgba(34,211,238,0.3)]'
+                : 'border-white/10 bg-white/[0.04] text-slate-400 hover:text-cyan-100'
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" />
@@ -485,12 +495,12 @@ export function HudApp() {
         </div>
 
         {/* Phase 1 Live Test Strip (tests click-through arrows & circles immediately) */}
-        <div className="mt-2 flex items-center justify-between border-t border-slate-800/80 pt-1.5 text-[11px]">
+        <div className="mt-2 flex items-center justify-between border-t border-white/[0.07] pt-2 text-[11px]">
           <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={handleQuickArrow}
-              className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-slate-200 hover:border-cyan-500/60 hover:text-cyan-300"
+              className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-slate-200 backdrop-blur-md transition hover:border-cyan-300/50 hover:text-cyan-200 hover:shadow-[0_0_12px_rgba(34,211,238,0.25)]"
             >
               <ArrowUpRight className="h-3 w-3" />
               Draw Arrow
@@ -498,7 +508,7 @@ export function HudApp() {
             <button
               type="button"
               onClick={handleQuickCircle}
-              className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-slate-200 hover:border-amber-500/60 hover:text-amber-300"
+              className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-slate-200 backdrop-blur-md transition hover:border-amber-300/50 hover:text-amber-200 hover:shadow-[0_0_12px_rgba(245,158,11,0.25)]"
             >
               <Circle className="h-3 w-3" />
               Draw Circle
@@ -506,7 +516,7 @@ export function HudApp() {
             <button
               type="button"
               onClick={handleClear}
-              className="flex items-center gap-1 rounded-md border border-slate-700/80 bg-slate-900 px-2 py-0.5 text-slate-300 hover:border-red-500/60 hover:text-red-300"
+              className="flex items-center gap-1 rounded-full border border-white/10 bg-white/[0.04] px-2.5 py-1 text-slate-300 backdrop-blur-md transition hover:border-rose-300/50 hover:text-rose-200 hover:shadow-[0_0_12px_rgba(244,63,94,0.25)]"
             >
               <Eraser className="h-3 w-3" />
               Clear
@@ -519,16 +529,19 @@ export function HudApp() {
         {agentStatus && (
           <p
             role="status"
-            className="mt-1 max-h-16 select-text overflow-y-auto whitespace-pre-wrap break-words text-[10px] leading-4 text-slate-400"
+            className="mt-1.5 flex max-h-16 items-start gap-1.5 overflow-y-auto whitespace-pre-wrap break-words text-[10px] leading-4 text-cyan-100/70"
           >
-            {agentStatus}
+            {agentRunning && (
+              <span className="mt-1 h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-cyan-300 shadow-[0_0_8px_#22d3ee]" />
+            )}
+            <span className="select-text">{agentStatus}</span>
           </p>
         )}
 
         {/* Collapsible Settings Drawer (Overlay Colors + Mouse Speed) */}
         {showSettings && (
-          <div className="mt-2 max-h-[calc(100vh-90px)] space-y-2 overflow-y-auto border-t border-slate-800/80 pt-2 text-[11px] text-slate-300">
-            <section className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+          <div className="skydive-scroll mt-2 max-h-[calc(100vh-90px)] space-y-2 overflow-y-auto border-t border-white/[0.07] pt-2 text-[11px] text-slate-300">
+            <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-2.5 backdrop-blur-md">
               <p className="font-semibold text-slate-100">AI routing</p>
               <div className="mt-1 flex gap-1">
                 <button
@@ -615,7 +628,7 @@ export function HudApp() {
             </div>
 
             {providerMode === 'hybrid' && (
-              <section className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+              <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-2.5 backdrop-blur-md">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <p className="font-semibold text-slate-100">OpenRouter Vision</p>
@@ -696,7 +709,7 @@ export function HudApp() {
               </section>
             )}
 
-            <section className="rounded-lg border border-slate-800 bg-slate-900/70 p-2.5">
+            <section className="rounded-2xl border border-white/10 bg-white/[0.03] p-2.5 backdrop-blur-md">
               <div className="flex items-center justify-between gap-2">
                 <div>
                   <p className="font-semibold text-slate-100">GitHub Copilot</p>

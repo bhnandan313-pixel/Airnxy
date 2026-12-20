@@ -14,7 +14,7 @@ export function ApprovalBanner({
       role="alertdialog"
       aria-labelledby="approval-title"
       aria-describedby="approval-reason"
-      className="mt-2 w-full max-w-[630px] rounded-xl border border-amber-400/70 bg-slate-950/95 p-3 text-slate-100 shadow-xl"
+      className="animate-skydive-pop mt-2 w-full max-w-[630px] rounded-3xl border border-amber-300/40 bg-slate-950/90 p-3.5 text-slate-100 shadow-[0_18px_48px_rgba(0,0,0,0.6),0_0_32px_rgba(245,158,11,0.18)] backdrop-blur-xl"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0">
@@ -34,7 +34,7 @@ export function ApprovalBanner({
             type="button"
             disabled={resolving}
             onClick={() => onResolve(false)}
-            className="rounded-md border border-slate-600 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+            className="rounded-full border border-white/15 bg-white/[0.04] px-3 py-1.5 text-xs font-semibold text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
           >
             Deny
           </button>
@@ -42,7 +42,7 @@ export function ApprovalBanner({
             type="button"
             disabled={resolving}
             onClick={() => onResolve(true)}
-            className="rounded-md bg-amber-400 px-2.5 py-1 text-xs font-bold text-slate-950 hover:bg-amber-300 disabled:opacity-50"
+            className="rounded-full bg-gradient-to-br from-amber-300 to-amber-500 px-3.5 py-1.5 text-xs font-bold text-slate-950 shadow-[0_0_18px_rgba(245,158,11,0.45)] ring-1 ring-white/30 transition hover:scale-105 disabled:opacity-50 disabled:hover:scale-100"
           >
             Approve
           </button>

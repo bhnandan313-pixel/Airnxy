@@ -49,8 +49,9 @@ export function CircleHighlight({
             backgroundColor: `${shape.bg_color}eb`,
             color: shape.text_color,
             borderColor: `${shape.accent_color}cc`,
+            boxShadow: `0 14px 40px rgba(0,0,0,0.5), 0 0 24px ${shape.accent_color}55`,
           }}
-          className="pointer-events-none fixed rounded-lg border px-3 py-1.5 text-xs font-semibold shadow-xl backdrop-blur-md animate-skydive-pop"
+          className="pointer-events-none fixed rounded-full border px-4 py-2 text-xs font-semibold shadow-xl backdrop-blur-xl animate-skydive-pop"
         >
           {shape.label}
         </div>

@@ -108,7 +108,7 @@ export const ModeIndicator: React.FC<ModeIndicatorProps> = ({ compact = false })
   return (
     <div
       title={`${config.subtext} — ${route.target_app}`}
-      className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-full border text-xs font-mono backdrop-blur-md transition-all duration-300 ${config.badgeColor}`}
+      className={`animate-skydive-pop inline-flex shrink-0 items-center gap-2 rounded-full border bg-slate-950/70 px-3 py-1.5 text-xs font-mono shadow-[0_8px_24px_rgba(0,0,0,0.45)] backdrop-blur-xl transition-all duration-300 ${config.badgeColor}`}
     >
       <div className="flex items-center gap-1.5">
         <span className={`w-2 h-2 rounded-full ${config.dotColor}`} />

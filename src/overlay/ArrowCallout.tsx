@@ -120,13 +120,21 @@ export function ArrowCallout({
           backgroundColor: `${shape.bg_color}eb`,
           color: shape.text_color,
           borderColor: `${shape.accent_color}cc`,
+          boxShadow: `0 18px 48px rgba(0,0,0,0.55), 0 0 30px ${shape.accent_color}4d`,
         }}
-        className="pointer-events-none fixed max-w-[290px] rounded-xl border-2 px-3.5 py-2.5 text-[13px] font-medium leading-snug shadow-2xl backdrop-blur-md animate-skydive-pop"
+        className="pointer-events-none fixed max-w-[290px] rounded-2xl border-2 px-4 py-3 text-[13px] font-medium leading-snug shadow-2xl backdrop-blur-xl animate-skydive-pop"
       >
         <div
           style={{ color: shape.accent_color }}
-          className="mb-0.5 text-[10px] font-bold uppercase tracking-widest"
+          className="mb-1 flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-[0.22em]"
         >
+          <span
+            className="h-1.5 w-1.5 rounded-full"
+            style={{
+              backgroundColor: shape.accent_color,
+              boxShadow: `0 0 8px ${shape.accent_color}`,
+            }}
+          />
           Skydive
         </div>
         <Typewriter text={shape.text} enabled={shape.animate_typewriter} />

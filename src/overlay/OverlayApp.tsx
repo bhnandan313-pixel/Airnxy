@@ -231,9 +231,9 @@ export function OverlayApp() {
                 left: `${(shape.x / 1000) * 100}%`,
                 top: `${(shape.y / 1000) * 100}%`,
                 borderColor: shape.accent_color,
-                boxShadow: `0 0 16px ${shape.accent_color}70`,
+                boxShadow: `0 10px 36px rgba(0,0,0,0.5), 0 0 22px ${shape.accent_color}80`,
               }}
-              className="pointer-events-none fixed -translate-x-1/2 -translate-y-1/2 rounded-md border bg-slate-950/95 px-2 py-1 text-xs font-semibold text-slate-50 shadow-lg"
+              className="pointer-events-none fixed -translate-x-1/2 -translate-y-1/2 rounded-full border bg-slate-950/85 px-3 py-1.5 text-xs font-semibold text-slate-50 shadow-lg backdrop-blur-xl animate-skydive-pop"
             >
               <span style={{ color: shape.accent_color }}>
                 [{shape.ref_id}]
@@ -249,8 +249,9 @@ export function OverlayApp() {
               backgroundColor: `${shape.bg_color}eb`,
               color: shape.text_color,
               borderColor: `${shape.accent_color}bb`,
+              boxShadow: `0 18px 48px rgba(0,0,0,0.55), 0 0 28px ${shape.accent_color}55`,
             }}
-            className="pointer-events-none fixed bottom-10 left-1/2 -translate-x-1/2 rounded-full border px-5 py-2 text-sm font-medium shadow-2xl backdrop-blur-md animate-skydive-pop"
+            className="pointer-events-none fixed bottom-10 left-1/2 -translate-x-1/2 rounded-full border px-6 py-3 text-sm font-medium shadow-2xl backdrop-blur-xl animate-skydive-pop"
           >
             {shape.text}
           </div>
