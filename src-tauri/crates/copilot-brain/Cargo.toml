@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2021"
 
 [dependencies]
+enigo = "0.3"
 llm-providers = { path = "../llm-providers" }
 os-engine = { path = "../os-engine" }
 vision-router = { path = "../vision-router" }
