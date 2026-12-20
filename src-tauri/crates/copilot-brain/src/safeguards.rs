@@ -196,21 +196,17 @@ pub fn evaluate_action(
         }
 
         AgentToolCall::BrowserOpen { url } => {
-            let lower = url.trim().to_lowercase();
-            if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-                return SafeguardVerdict::Block(
-                    "Only http:// and https:// URLs are permitted in browser_open.".to_string(),
-                );
+            match crate::browser_mcp::validate_url_policy(
+                url,
+                &[],
+                &crate::browser_mcp::DEFAULT_BLOCKED_DOMAINS
+                    .iter()
+                    .map(|domain| (*domain).to_string())
+                    .collect::<Vec<_>>(),
+            ) {
+                Ok(()) => SafeguardVerdict::Allow,
+                Err(reason) => SafeguardVerdict::Block(reason),
             }
-            if let Some(domain) = crate::browser_mcp::DEFAULT_BLOCKED_DOMAINS
-                .iter()
-                .find(|&&domain| lower.contains(domain))
-            {
-                return SafeguardVerdict::Block(format!(
-                    "Navigation to sensitive domain '{domain}' is blocked by Airnxy policy."
-                ));
-            }
-            SafeguardVerdict::Allow
         }
 
         AgentToolCall::BrowserClick {

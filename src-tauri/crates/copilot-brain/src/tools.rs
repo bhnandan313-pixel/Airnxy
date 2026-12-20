@@ -82,11 +82,13 @@ pub enum AgentToolCall {
         url: String,
     },
     BrowserClick {
+        #[serde(alias = "selector")]
         element_ref: String,
         #[serde(default)]
         target_label: Option<String>,
     },
     BrowserFill {
+        #[serde(alias = "selector")]
         element_ref: String,
         value: String,
         #[serde(default)]
@@ -95,15 +97,6 @@ pub enum AgentToolCall {
     BrowserAuthLogin {
         #[serde(alias = "profile_name")]
         profile: String,
-    },
-    BrowserClickRef {
-        selector: String,
-        target_label: String,
-    },
-    BrowserFillRef {
-        selector: String,
-        value: String,
-        target_label: String,
     },
     ClickUiElement {
         element_id: usize,
@@ -242,8 +235,13 @@ impl AgentToolCall {
             serde_json::from_str(raw_args)
                 .map_err(|e| format!("Invalid JSON arguments for tool '{name}': {e}"))?
         };
+        let canonical_name = match name {
+            "browser_click_ref" => "browser_click",
+            "browser_fill_ref" => "browser_fill",
+            other => other,
+        };
 
-        let tagged = match name {
+        let tagged = match canonical_name {
             "clear_overlay" => json!({ "tool": "clear_overlay" }),
             other => json!({ "tool": other, "args": args_val }),
         };
@@ -265,8 +263,6 @@ impl AgentToolCall {
                 | Self::BrowserClick { .. }
                 | Self::BrowserFill { .. }
                 | Self::BrowserAuthLogin { .. }
-                | Self::BrowserClickRef { .. }
-                | Self::BrowserFillRef { .. }
         )
     }
 }
@@ -413,11 +409,11 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
                 "type": "function",
                 "function": {
                     "name": "browser_click",
-                    "description": "Clicks an interactive browser element reference such as @e1.",
+                    "description": "Clicks an interactive browser element from the latest browser_snapshot.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "element_ref": { "type": "string" },
+                            "element_ref": { "type": "string", "description": "Semantic ref from the latest browser_snapshot, e.g. @e1. Must exist in the most recent snapshot." },
                             "target_label": { "type": "string", "description": "Accessible name of the target." }
                         },
                         "required": ["element_ref"]
@@ -432,7 +428,7 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "element_ref": { "type": "string" },
+                            "element_ref": { "type": "string", "description": "Semantic ref from the latest browser_snapshot, e.g. @e1. Must exist in the most recent snapshot." },
                             "value": { "type": "string" },
                             "target_label": { "type": "string", "description": "Accessible name of the target." }
                         },
@@ -451,37 +447,6 @@ pub fn tool_definitions(mode: AgentMode) -> Vec<Value> {
                             "profile": { "type": "string", "description": "Saved agent-browser auth profile name." }
                         },
                         "required": ["profile"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "browser_click_ref",
-                    "description": "Clicks an interactive browser element reference such as @e1.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "selector": { "type": "string" },
-                            "target_label": { "type": "string", "description": "Accessible name of the target; used by Airnxy safety checks." }
-                        },
-                        "required": ["selector", "target_label"]
-                    }
-                }
-            }),
-            json!({
-                "type": "function",
-                "function": {
-                    "name": "browser_fill_ref",
-                    "description": "Fills a browser input reference such as @e1.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "selector": { "type": "string" },
-                            "value": { "type": "string" },
-                            "target_label": { "type": "string", "description": "Accessible name of the target." }
-                        },
-                        "required": ["selector", "value", "target_label"]
                     }
                 }
             }),
@@ -613,10 +578,26 @@ mod tests {
 
         let act_tools = tool_definitions(AgentMode::Act);
         assert!(has_tool(&act_tools, "read_ui_tree"));
-        assert!(has_tool(&act_tools, "browser_click_ref"));
+        assert!(has_tool(&act_tools, "browser_click"));
+        assert!(!has_tool(&act_tools, "browser_click_ref"));
         assert!(has_tool(&act_tools, "browser_auth_login"));
         assert!(has_tool(&act_tools, "click_ui_element"));
         assert!(has_tool(&act_tools, "set_ui_text"));
+    }
+
+    #[test]
+    fn legacy_browser_click_names_parse_canonically() {
+        assert!(matches!(
+            AgentToolCall::parse("browser_click_ref", r#"{"selector":"@e1","target_label":"Submit"}"#)
+                .unwrap(),
+            AgentToolCall::BrowserClick { element_ref, .. } if element_ref == "@e1"
+        ));
+        assert!(matches!(
+            AgentToolCall::parse("browser_fill_ref", r#"{"selector":"@e2","value":"hello"}"#)
+                .unwrap(),
+            AgentToolCall::BrowserFill { element_ref, value, .. }
+                if element_ref == "@e2" && value == "hello"
+        ));
     }
 
     #[test]

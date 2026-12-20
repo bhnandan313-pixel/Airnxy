@@ -53,6 +53,195 @@ pub struct BrowserMcpConfig {
     pub confirm_actions: Vec<String>,
 }
 
+use std::sync::atomic::AtomicBool;
+
+pub fn extract_url_host(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next()?.trim_start_matches('[')
+    } else {
+        host_port.split(':').next()?
+    };
+    let normalized = host.trim().to_ascii_lowercase();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(normalized)
+    }
+}
+
+fn host_matches_pattern(host: &str, full_lower_url: &str, pattern: &str) -> bool {
+    let pat = pattern.trim().to_ascii_lowercase();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('/') {
+        return full_lower_url.contains(&pat);
+    }
+    let clean = pat.trim_start_matches("*.").trim_start_matches('.');
+    host == clean || host.ends_with(&format!(".{clean}"))
+}
+
+pub fn validate_url_policy(
+    url: &str,
+    allowed_domains: &[String],
+    blocked_domains: &[String],
+) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err(format!(
+            "Only http:// and https:// URLs are permitted: {trimmed}"
+        ));
+    }
+    let host = extract_url_host(&lower)
+        .ok_or_else(|| format!("Invalid or missing hostname in URL: {trimmed}"))?;
+    if let Some(blocked) = blocked_domains
+        .iter()
+        .find(|pat| host_matches_pattern(&host, &lower, pat))
+    {
+        return Err(format!(
+            "Navigation to restricted sensitive domain ('{blocked}') is blocked by Airnxy policy."
+        ));
+    }
+    if !allowed_domains.is_empty()
+        && !allowed_domains
+            .iter()
+            .any(|pat| host_matches_pattern(&host, &lower, pat))
+    {
+        return Err(format!(
+            "Domain '{host}' is not in the configured Airnxy allowed_domains list."
+        ));
+    }
+    Ok(())
+}
+
+pub fn normalize_element_ref(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(|c| c == '[' || c == ']');
+    let stripped = trimmed.strip_prefix("ref=").unwrap_or(trimmed);
+    if stripped.starts_with('@') {
+        stripped.to_string()
+    } else if stripped.starts_with('e')
+        && stripped.len() > 1
+        && stripped[1..].chars().all(|c| c.is_ascii_digit())
+    {
+        format!("@{stripped}")
+    } else {
+        stripped.to_string()
+    }
+}
+
+pub fn extract_refs_from_snapshot(snapshot_text: &str) -> HashSet<String> {
+    let mut refs = HashSet::new();
+    let mut i = 0;
+    let bytes = snapshot_text.as_bytes();
+    while i < bytes.len() {
+        if snapshot_text[i..].starts_with("[ref=e") {
+            let start = i + 5;
+            let mut end = start + 1;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start + 1 {
+                refs.insert(format!("@{}", &snapshot_text[start..end]));
+            }
+            i = end;
+            continue;
+        }
+        if snapshot_text[i..].starts_with("@e") {
+            let start = i;
+            let mut end = start + 2;
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end > start + 2 {
+                refs.insert(snapshot_text[start..end].to_string());
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    refs
+}
+
+pub fn sanitize_error_for_llm(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(400));
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let looks_secret = lower.starts_with("bearer")
+            || lower.contains("password=")
+            || lower.contains("token=")
+            || lower.contains("secret=")
+            || lower.contains("cookie=")
+            || token.len() > 64;
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(if looks_secret { "[REDACTED]" } else { token });
+        if out.len() >= 360 {
+            out.push_str("...");
+            break;
+        }
+    }
+    if out.is_empty() {
+        "Unknown browser error".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn parse_mcp_result(result: &Value) -> Result<String, String> {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| result.get("structuredContent").map(ToString::to_string))
+        .unwrap_or_else(|| result.to_string());
+    if is_error {
+        return Err(extract_nested_error_message(&text).unwrap_or(text));
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(text.trim()) {
+        if parsed.get("success").and_then(Value::as_bool) == Some(false) {
+            let err_msg = parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .or_else(|| parsed.get("message").and_then(Value::as_str))
+                .unwrap_or("Browser command reported success=false");
+            return Err(err_msg.to_string());
+        }
+        if let Some(data_str) = parsed.get("data").and_then(Value::as_str) {
+            return Ok(data_str.to_string());
+        }
+    }
+    Ok(text)
+}
+
+fn extract_nested_error_message(text: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(text.trim()).ok()?;
+    parsed
+        .get("error")
+        .and_then(Value::as_str)
+        .or_else(|| parsed.get("message").and_then(Value::as_str))
+        .map(ToString::to_string)
+}
+
 impl Default for BrowserMcpConfig {
     fn default() -> Self {
         Self {
@@ -155,11 +344,25 @@ pub fn is_tab_gone_error(error: &str) -> bool {
 }
 
 pub fn extract_pending_confirmation(result: &Value) -> Option<PendingBrowserConfirmation> {
+    if result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let text_json = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text").and_then(Value::as_str))
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
     let structured = result
         .get("structuredContent")
         .and_then(|value| value.get("response"))
         .and_then(|value| value.get("data"))
         .or_else(|| result.get("structuredContent"))
+        .or(text_json.as_ref())
         .unwrap_or(result);
 
     let confirmation_id = structured
@@ -188,6 +391,7 @@ struct McpProcess {
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     tool_schemas: Value,
+    attached_cdp: bool,
 }
 
 /// Manages a single `agent-browser mcp` stdio sidecar for `copilot-brain`.
@@ -196,6 +400,7 @@ pub struct BrowserMcpClient {
     proc: Mutex<Option<McpProcess>>,
     next_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
+    attached_cdp: AtomicBool,
 }
 
 impl Default for BrowserMcpClient {
@@ -212,6 +417,7 @@ impl BrowserMcpClient {
             proc: Mutex::new(None),
             next_id: AtomicU64::new(1),
             shutdown_tx,
+            attached_cdp: AtomicBool::new(false),
         }
     }
 
@@ -223,6 +429,23 @@ impl BrowserMcpClient {
         &self.config.blocked_domains
     }
 
+    pub async fn session_status(&self) -> Value {
+        let guard = self.proc.lock().await;
+        let connected = guard.is_some();
+        let mode = if !connected {
+            "stopped"
+        } else if guard.as_ref().is_some_and(|process| process.attached_cdp) {
+            "cdp_attached"
+        } else {
+            "managed_browser"
+        };
+        json!({
+            "connected": connected,
+            "mode": mode,
+            "pin_tab": self.config.pin_tab
+        })
+    }
+
     pub async fn is_ready(&self) -> bool {
         is_cdp_ready(self.config.cdp_port).await
     }
@@ -232,14 +455,14 @@ impl BrowserMcpClient {
         if guard.is_some() {
             return Ok(());
         }
-        if !self.config.allowed_domains.is_empty()
-            && (self.config.auto_connect || self.config.cdp_port.is_some())
-        {
-            return Err(
-                "`agent-browser` rejects `--allowed-domains` with CDP or auto-connect; browser automation was skipped."
-                    .to_string(),
-            );
-        }
+        let attach_cdp = if let Some(port) = self.config.cdp_port {
+            is_cdp_ready(Some(port)).await
+        } else if self.config.auto_connect {
+            is_cdp_ready(None).await
+        } else {
+            false
+        };
+        self.attached_cdp.store(attach_cdp, Ordering::SeqCst);
         self.shutdown_tx.send_replace(false);
         let mut shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -259,15 +482,16 @@ impl BrowserMcpClient {
             command
         };
 
-        if let Some(port) = self.config.cdp_port {
-            cmd.args(["--cdp", &port.to_string()]);
-        } else if self.config.auto_connect {
-            cmd.arg("--auto-connect");
-        }
-        if self.config.pin_tab {
-            cmd.arg("--pin-tab");
-        }
-        if !self.config.allowed_domains.is_empty() {
+        if attach_cdp {
+            if let Some(port) = self.config.cdp_port {
+                cmd.args(["--cdp", &port.to_string()]);
+            } else {
+                cmd.arg("--auto-connect");
+            }
+            if self.config.pin_tab {
+                cmd.arg("--pin-tab");
+            }
+        } else if !self.config.allowed_domains.is_empty() {
             cmd.args(["--allowed-domains", &self.config.allowed_domains.join(",")]);
         }
         if !self.config.confirm_actions.is_empty() {
@@ -303,6 +527,7 @@ impl BrowserMcpClient {
             stdin,
             stdout: BufReader::new(stdout),
             tool_schemas: Value::Null,
+            attached_cdp: attach_cdp,
         };
 
         let init_id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -391,23 +616,12 @@ impl BrowserMcpClient {
 
     fn validate_args(&self, tool: &str, arguments: &Value) -> Result<(), String> {
         if let Some(url) = arguments.get("url").and_then(Value::as_str) {
-            let lower = url.trim().to_lowercase();
-            if !(lower.starts_with("https://") || lower.starts_with("http://")) {
-                return Err(format!(
-                    "Blocked non-HTTP URL scheme in {tool}: {}",
-                    url.trim()
-                ));
-            }
-            if let Some(blocked) = self
-                .config
-                .blocked_domains
-                .iter()
-                .find(|domain| lower.contains(&domain.to_lowercase()))
-            {
-                return Err(format!(
-                    "Blocked navigation to restricted sensitive domain ('{blocked}')"
-                ));
-            }
+            validate_url_policy(
+                url,
+                &self.config.allowed_domains,
+                &self.config.blocked_domains,
+            )
+            .map_err(|error| format!("Blocked navigation in {tool}: {error}"))?;
         }
 
         for key in ["selector", "ref", "profile", "name"] {
@@ -511,6 +725,7 @@ impl BrowserMcpClient {
 
     pub async fn shutdown(&self) {
         self.shutdown_tx.send_replace(true);
+        self.attached_cdp.store(false, Ordering::SeqCst);
         let mut guard = self.proc.lock().await;
         if let Some(mut process) = guard.take() {
             let _ = process.child.kill().await;
@@ -697,7 +912,10 @@ async fn read_rpc_response_timeout(
 
 #[cfg(test)]
 mod tests {
-    use super::{has_tool, normalize_arguments, BrowserMcpClient, BrowserMcpConfig};
+    use super::{
+        extract_pending_confirmation, extract_refs_from_snapshot, has_tool, normalize_arguments,
+        parse_mcp_result, sanitize_error_for_llm, validate_url_policy, BrowserMcpClient,
+    };
     use serde_json::json;
 
     #[test]
@@ -726,22 +944,85 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn refuses_unsupported_domain_allowlist_with_browser_attachment() {
-        let client = BrowserMcpClient::new(BrowserMcpConfig {
-            binary_path: "unused-agent-browser".to_string(),
-            auto_connect: true,
-            cdp_port: None,
-            pin_tab: false,
-            allowed_domains: vec!["example.com".to_string()],
-            blocked_domains: vec![],
-            confirm_actions: vec![],
-        });
+    #[test]
+    fn parses_real_mcp_envelopes() {
+        assert_eq!(
+            parse_mcp_result(&json!({
+                "content": [{"type": "text", "text": "Clicked @e1"}],
+                "isError": false
+            }))
+            .unwrap(),
+            "Clicked @e1"
+        );
+        assert_eq!(
+            parse_mcp_result(&json!({
+                "content": [{"type": "text", "text": "Unknown ref: e999"}],
+                "isError": true
+            }))
+            .unwrap_err(),
+            "Unknown ref: e999"
+        );
+        assert_eq!(
+            parse_mcp_result(&json!({
+                "content": [{"type": "text", "text": "{\"success\":false,\"error\":\"Navigation blocked\"}"}],
+                "isError": false
+            }))
+            .unwrap_err(),
+            "Navigation blocked"
+        );
+    }
 
-        assert!(client
-            .ensure_started()
-            .await
-            .unwrap_err()
-            .contains("rejects `--allowed-domains`"));
+    #[test]
+    fn extracts_confirmation_and_snapshot_refs() {
+        let result = json!({
+            "content": [{"type": "text", "text": "{\"status\":\"confirmation_required\",\"confirmation_id\":\"conf_42\",\"action\":\"Click Delete\"}"}],
+            "isError": false
+        });
+        assert_eq!(
+            extract_pending_confirmation(&result)
+                .unwrap()
+                .confirmation_id,
+            "conf_42"
+        );
+        let refs = extract_refs_from_snapshot(
+            "- link \"Learn more\" [ref=e1]\n- button \"Submit\" [ref=e2]",
+        );
+        assert_eq!(refs.len(), 2);
+        assert!(refs.contains("@e1"));
+        assert!(refs.contains("@e2"));
+    }
+
+    #[test]
+    fn applies_url_and_error_policy() {
+        assert!(validate_url_policy("https://example.com", &[], &["paypal.com".into()]).is_ok());
+        assert!(
+            validate_url_policy("https://paypal.com/pay", &[], &["paypal.com".into()]).is_err()
+        );
+        assert!(validate_url_policy("https://evil.com", &["example.com".into()], &[]).is_err());
+        assert!(
+            validate_url_policy("https://docs.example.com", &["example.com".into()], &[]).is_ok()
+        );
+        let sanitized = sanitize_error_for_llm(
+            "Login failed token=abc123 password=secret because the profile was missing",
+        );
+        assert!(sanitized.contains("[REDACTED]"));
+        assert!(sanitized.contains("profile"));
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires live agent-browser binary & internet"]
+    async fn live_example_com_smoke_test() {
+        let client = BrowserMcpClient::default();
+        client.open("https://example.com").await.unwrap();
+        let snapshot =
+            parse_mcp_result(&client.snapshot_interactive(false).await.unwrap()).unwrap();
+        assert!(extract_refs_from_snapshot(&snapshot).contains("@e1"));
+        assert!(parse_mcp_result(
+            &json!({"content":[{"type":"text","text":"Unknown ref: e999"}],"isError":true})
+        )
+        .is_err());
+        let click = client.click_ref("@e1").await;
+        assert!(click.is_ok());
+        client.shutdown().await;
     }
 }
