@@ -402,7 +402,7 @@ export function HudApp() {
       >
         {/* Skydive gradient hairline across the top of the pill */}
         <div className="pointer-events-none absolute inset-x-8 top-0 h-px bg-gradient-to-r from-transparent via-cyan-300/70 to-transparent" />
-        <div className="flex items-center gap-2">
+        <div className="flex items-center justify-between gap-2">
           {/* Drag handle (lets you slide the pill anywhere on screen) */}
           <div
             data-tauri-drag-region
@@ -448,37 +448,6 @@ export function HudApp() {
 
           <ModeIndicator />
 
-          {/* Prompt Bar */}
-          <form onSubmit={handleSubmit} className="flex flex-1 items-center gap-1.5">
-            <input
-              value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
-              placeholder={
-                mode === 'guide'
-                  ? 'Ask Skydive to point & guide on screen…'
-                  : 'Ask Skydive to act on your desktop…'
-              }
-              className="w-full rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs text-white shadow-inner backdrop-blur-md transition placeholder:text-slate-500 focus:border-cyan-300/60 focus:shadow-[0_0_18px_rgba(34,211,238,0.25)] focus:outline-none"
-            />
-            <button
-              type="submit"
-              title="Run Skydive agent"
-              disabled={agentRunning}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-cyan-300 to-sky-500 text-slate-950 shadow-[0_0_18px_rgba(34,211,238,0.45)] ring-1 ring-white/30 transition hover:scale-105 hover:from-cyan-200 hover:to-sky-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:scale-100"
-            >
-              <Send className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={handleStop}
-              title="Stop agent actions"
-              disabled={!agentRunning}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-rose-400/40 bg-rose-500/10 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.15)] transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-35"
-            >
-              <Square className="h-3 w-3 fill-current" />
-            </button>
-          </form>
-
           {/* Settings toggle */}
           <button
             type="button"
@@ -493,6 +462,37 @@ export function HudApp() {
             <SlidersHorizontal className="h-3.5 w-3.5" />
           </button>
         </div>
+
+        {/* Prompt Bar */}
+        <form onSubmit={handleSubmit} className="mt-2 flex min-w-0 items-center gap-1.5">
+          <input
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder={
+              mode === 'guide'
+                ? 'Ask Skydive to point & guide on screen…'
+                : 'Ask Skydive to act on your desktop…'
+            }
+            className="min-w-0 flex-1 rounded-full border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs text-white shadow-inner backdrop-blur-md transition placeholder:text-slate-500 focus:border-cyan-300/60 focus:shadow-[0_0_18px_rgba(34,211,238,0.25)] focus:outline-none"
+          />
+          <button
+            type="submit"
+            title="Run Skydive agent"
+            disabled={agentRunning}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-cyan-300 to-sky-500 text-slate-950 shadow-[0_0_18px_rgba(34,211,238,0.45)] ring-1 ring-white/30 transition hover:scale-105 hover:from-cyan-200 hover:to-sky-400 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:scale-100"
+          >
+            <Send className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={handleStop}
+            title="Stop agent actions"
+            disabled={!agentRunning}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-rose-400/40 bg-rose-500/10 text-rose-300 shadow-[0_0_12px_rgba(244,63,94,0.15)] transition hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-35"
+          >
+            <Square className="h-3 w-3 fill-current" />
+          </button>
+        </form>
 
         {/* Phase 1 Live Test Strip (tests click-through arrows & circles immediately) */}
         <div className="mt-2 flex items-center justify-between border-t border-white/[0.07] pt-2 text-[11px]">
