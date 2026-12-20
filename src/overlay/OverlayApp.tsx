@@ -6,6 +6,7 @@ import type {
   OverlayShape,
   VisionCalloutPayload,
 } from '../types/skydive';
+import { ModeIndicator } from '../components/ModeIndicator';
 import { ArrowCallout } from './ArrowCallout';
 import { clampCoordinate, normalizeTtlMs } from './bounds';
 import { CircleHighlight } from './CircleHighlight';
@@ -255,6 +256,9 @@ export function OverlayApp() {
           </div>
         );
       })}
+      <div className="fixed top-4 right-4 pointer-events-none">
+        <ModeIndicator compact />
+      </div>
       {ghostCursor && <GhostCursor x={ghostCursor.x} y={ghostCursor.y} />}
     </div>
   );

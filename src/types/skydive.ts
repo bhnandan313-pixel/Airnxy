@@ -96,6 +96,13 @@ export type AgentEvent =
   | { type: 'ghost_cursor'; x: number; y: number }
   | ({ type: 'approval_required' } & ApprovalRequest)
   | { type: 'assistant_message'; text: string }
+  | {
+      type: 'route_changed';
+      mode: 'browser' | 'copilot' | 'hybrid' | 'vision_fallback';
+      target_app: string;
+      latency_ms: number;
+      active_ref_count: number;
+    }
   | { type: 'aborted'; reason: string }
   | { type: 'error'; message: string }
   | { type: 'done' };

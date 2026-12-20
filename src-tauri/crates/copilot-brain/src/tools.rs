@@ -206,13 +206,31 @@ pub struct ApprovalRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentEvent {
-    Status { stage: String, message: String },
+    Status {
+        stage: String,
+        message: String,
+    },
     Overlay(OverlayCommand),
-    GhostCursor { x: i32, y: i32 },
+    GhostCursor {
+        x: i32,
+        y: i32,
+    },
     ApprovalRequired(ApprovalRequest),
-    AssistantMessage { text: String },
-    Aborted { reason: String },
-    Error { message: String },
+    AssistantMessage {
+        text: String,
+    },
+    RouteChanged {
+        mode: String, // "browser" | "copilot" | "hybrid" | "vision_fallback"
+        target_app: String,
+        latency_ms: u64,
+        active_ref_count: usize,
+    },
+    Aborted {
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
     Done,
 }
 

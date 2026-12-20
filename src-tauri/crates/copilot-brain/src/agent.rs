@@ -31,6 +31,28 @@ pub fn clear_model_cooldowns(cooldowns: &ModelCooldowns) -> Result<(), String> {
     Ok(())
 }
 
+fn count_browser_refs(snapshot: &Value) -> usize {
+    let text = snapshot.to_string();
+    let bracket_refs = text.matches("[ref=e").count();
+    if bracket_refs > 0 {
+        bracket_refs
+    } else {
+        text.matches("@e").count()
+    }
+}
+
+/// Live perception-route telemetry for a single `run_prompt` execution.
+/// Threaded through `execute_tool` so tool executions can emit
+/// `RouteChanged` without `copilot-brain` depending on Tauri.
+struct RouteTelemetry {
+    route_start: Instant,
+    used_browser: bool,
+    used_native: bool,
+    hybrid_emitted: bool,
+    vision_emitted: bool,
+    active_ref_count: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentProviderMode {
@@ -176,6 +198,16 @@ impl CopilotAgent {
     ) where
         F: Fn(AgentEvent) + Send + Sync + Clone + 'static,
     {
+        let route_start = std::time::Instant::now();
+        let mut route_telemetry = RouteTelemetry {
+            route_start,
+            used_browser: false,
+            used_native: false,
+            hybrid_emitted: false,
+            vision_emitted: false,
+            active_ref_count: 0,
+        };
+
         emit(AgentEvent::Status {
             stage: "thinking".to_string(),
             message: format!("Planning in {:?} mode...", mode),
@@ -239,6 +271,8 @@ impl CopilotAgent {
                     Ok(snapshot_text) => {
                         hint_task.abort();
                         browser_route = true;
+                        route_telemetry.active_ref_count =
+                            count_browser_refs(&Value::String(snapshot_text.clone()));
                         ui_context = format!(
                             "ACTIVE BROWSER WINDOW: \"{last_active_app}\" (CDP pinned tab)\nBROWSER A11Y SNAPSHOT:\n{snapshot_text}"
                         );
@@ -261,6 +295,26 @@ impl CopilotAgent {
                 });
             }
         }
+
+        let initial_mode = if browser_route {
+            route_telemetry.used_browser = true;
+            "browser"
+        } else if route == PerceptionRoute::VisionFallback {
+            "vision_fallback"
+        } else if latest_snapshot.is_some() {
+            // Native UIA route, or BrowserCdp was recommended but CDP was
+            // unavailable/failed, so this run fell back to the native UI tree.
+            route_telemetry.used_native = true;
+            "copilot"
+        } else {
+            "vision_fallback"
+        };
+        emit(AgentEvent::RouteChanged {
+            mode: initial_mode.to_string(),
+            target_app: last_active_app.clone(),
+            latency_ms: route_start.elapsed().as_millis() as u64,
+            active_ref_count: route_telemetry.active_ref_count,
+        });
 
         let system_prompt = build_system_prompt(mode);
         let tools_schema = tool_definitions(mode);
@@ -384,6 +438,7 @@ impl CopilotAgent {
                                 &mut orig_h,
                                 &mut last_active_app,
                                 &mut latest_snapshot,
+                                &mut route_telemetry,
                                 emit.clone(),
                             )
                             .await
@@ -427,6 +482,7 @@ impl CopilotAgent {
         orig_h: &mut u32,
         last_active_app: &mut String,
         latest_snapshot: &mut Option<UiSnapshot>,
+        route_telemetry: &mut RouteTelemetry,
         emit: F,
     ) -> String
     where
@@ -522,6 +578,56 @@ impl CopilotAgent {
                 }
             }
             SafeguardVerdict::Allow => {}
+        }
+
+        // --- Perception Route Telemetry ---
+        // Record which engines this run actually exercised (only reached for
+        // safeguard-approved tools) and emit a RouteChanged pill update the
+        // first time the run goes hybrid, or first falls back to vision.
+        if matches!(
+            &call,
+            AgentToolCall::BrowserSnapshot { .. }
+                | AgentToolCall::BrowserOpen { .. }
+                | AgentToolCall::BrowserClick { .. }
+                | AgentToolCall::BrowserFill { .. }
+                | AgentToolCall::BrowserAuthLogin { .. }
+                | AgentToolCall::BrowserClickRef { .. }
+                | AgentToolCall::BrowserFillRef { .. }
+        ) {
+            route_telemetry.used_browser = true;
+        }
+        if matches!(
+            &call,
+            AgentToolCall::ReadUiTree { .. }
+                | AgentToolCall::ClickUiElement { .. }
+                | AgentToolCall::SetUiText { .. }
+                | AgentToolCall::Click { .. }
+                | AgentToolCall::TypeText { .. }
+                | AgentToolCall::PressHotkey { .. }
+                | AgentToolCall::Scroll { .. }
+        ) {
+            route_telemetry.used_native = true;
+        }
+        if matches!(&call, AgentToolCall::LocateOnScreen { .. }) && !route_telemetry.vision_emitted
+        {
+            route_telemetry.vision_emitted = true;
+            emit(AgentEvent::RouteChanged {
+                mode: "vision_fallback".to_string(),
+                target_app: last_active_app.clone(),
+                latency_ms: route_telemetry.route_start.elapsed().as_millis() as u64,
+                active_ref_count: route_telemetry.active_ref_count,
+            });
+        } else if route_telemetry.used_browser
+            && route_telemetry.used_native
+            && !route_telemetry.hybrid_emitted
+        {
+            route_telemetry.hybrid_emitted = true;
+            emit(AgentEvent::RouteChanged {
+                mode: "hybrid".to_string(),
+                target_app: last_active_app.clone(),
+                latency_ms: route_telemetry.route_start.elapsed().as_millis() as u64,
+                active_ref_count: route_telemetry.active_ref_count,
+            });
         }
 
         // --- Dispatch Tool ---

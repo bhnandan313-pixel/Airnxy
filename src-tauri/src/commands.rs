@@ -243,6 +243,23 @@ pub async fn run_agent_prompt(
         agent
             .run_prompt(prompt, mode, speed, move |event| {
                 let _ = app_for_emit.emit("airnxy://agent-event", &event);
+                if let copilot_brain::AgentEvent::RouteChanged {
+                    mode,
+                    target_app,
+                    latency_ms,
+                    active_ref_count,
+                } = &event
+                {
+                    let _ = app_for_emit.emit(
+                        "perception_route_changed",
+                        serde_json::json!({
+                            "mode": mode,
+                            "target_app": target_app,
+                            "latency_ms": latency_ms,
+                            "active_ref_count": active_ref_count,
+                        }),
+                    );
+                }
             })
             .await;
     });

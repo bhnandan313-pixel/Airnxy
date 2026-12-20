@@ -28,6 +28,7 @@ import type {
   VisionModel,
   VisionSettings,
 } from '../types/skydive';
+import { ModeIndicator } from '../components/ModeIndicator';
 import { ApprovalBanner } from './ApprovalBanner';
 
 const PRESET_ACCENTS = ['#22d3ee', '#34d399', '#f59e0b', '#f43f5e', '#a78bfa'];
@@ -96,6 +97,9 @@ export function HudApp() {
           break;
         case 'overlay':
         case 'ghost_cursor':
+        case 'route_changed':
+          // Route telemetry is rendered by ModeIndicator via
+          // the dedicated `perception_route_changed` event.
           break;
       }
     })
@@ -431,6 +435,8 @@ export function HudApp() {
               Act
             </button>
           </div>
+
+          <ModeIndicator />
 
           {/* Prompt Bar */}
           <form onSubmit={handleSubmit} className="flex flex-1 items-center gap-1.5">
