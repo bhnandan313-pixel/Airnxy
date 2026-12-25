@@ -4,6 +4,7 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    OllamaLocal,
     GithubCopilot,
     Openrouter,
     Gemini,
@@ -13,7 +14,8 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 6] = [
+    pub const ALL: [ProviderKind; 7] = [
+        ProviderKind::OllamaLocal,
         ProviderKind::GithubCopilot,
         ProviderKind::OpencodeLocal,
         ProviderKind::OpencodeZen,
@@ -24,6 +26,7 @@ impl ProviderKind {
 
     pub fn key_name(self) -> &'static str {
         match self {
+            Self::OllamaLocal => "ollama_local",
             Self::GithubCopilot => "github_copilot",
             Self::Openrouter => "openrouter",
             Self::Gemini => "gemini",
@@ -35,6 +38,7 @@ impl ProviderKind {
 
     pub fn display_label(self) -> &'static str {
         match self {
+            Self::OllamaLocal => "Ollama (Local GPU)",
             Self::GithubCopilot => "GitHub Copilot",
             Self::Openrouter => "OpenRouter",
             Self::Gemini => "Google Gemini (API / Ultra Credits)",
@@ -46,6 +50,7 @@ impl ProviderKind {
 
     pub fn default_base_url(self) -> &'static str {
         match self {
+            Self::OllamaLocal => "http://127.0.0.1:11434",
             Self::GithubCopilot => "https://api.githubcopilot.com",
             Self::Openrouter => "https://openrouter.ai/api/v1",
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
@@ -57,6 +62,7 @@ impl ProviderKind {
 
     pub fn default_model(self) -> &'static str {
         match self {
+            Self::OllamaLocal => "qwen3.5:4b",
             Self::GithubCopilot => "gpt-4o",
             Self::Openrouter => "openrouter/free",
             Self::Gemini => "gemini-2.5-flash",
@@ -68,6 +74,7 @@ impl ProviderKind {
 
     pub fn default_vision_model(self) -> &'static str {
         match self {
+            Self::OllamaLocal => "qwen3.5:4b",
             Self::GithubCopilot => "gpt-4o",
             Self::Openrouter => "google/gemini-2.5-flash",
             Self::Gemini => "gemini-2.5-flash",
@@ -101,14 +108,40 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     pub fn default_for(kind: ProviderKind, priority: usize) -> Self {
+        let base_url = if kind == ProviderKind::OllamaLocal {
+            std::env::var("AIRNXY_OLLAMA_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .unwrap_or_else(|| kind.default_base_url().to_string())
+        } else {
+            kind.default_base_url().to_string()
+        };
+        let default_ollama_model = std::env::var("AIRNXY_OLLAMA_VISION_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+
         Self {
             id: kind,
             label: kind.display_label().to_string(),
-            enabled: matches!(kind, ProviderKind::GithubCopilot | ProviderKind::Openrouter),
+            enabled: matches!(
+                kind,
+                ProviderKind::OllamaLocal | ProviderKind::GithubCopilot | ProviderKind::Openrouter
+            ),
             priority,
-            selected_model: kind.default_model().to_string(),
-            vision_model: kind.default_vision_model().to_string(),
-            base_url: kind.default_base_url().to_string(),
+            selected_model: if kind == ProviderKind::OllamaLocal {
+                default_ollama_model
+                    .clone()
+                    .unwrap_or_else(|| kind.default_model().to_string())
+            } else {
+                kind.default_model().to_string()
+            },
+            vision_model: if kind == ProviderKind::OllamaLocal {
+                default_ollama_model.unwrap_or_else(|| kind.default_vision_model().to_string())
+            } else {
+                kind.default_vision_model().to_string()
+            },
+            base_url,
             username: if kind == ProviderKind::OpencodeLocal {
                 Some("opencode".to_string())
             } else {
@@ -149,6 +182,20 @@ pub struct ProvidersSnapshot {
     pub providers: Vec<ProviderConfig>,
     pub allow_paid_fallback: bool,
     pub auto_failover: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OllamaStatusSnapshot {
+    pub enabled: bool,
+    pub connected: bool,
+    pub base_url: String,
+    pub selected_model: String,
+    pub vision_model: String,
+    pub model_installed: bool,
+    pub loaded_in_vram: bool,
+    pub vram_bytes: Option<u64>,
+    pub installed_models: Vec<String>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

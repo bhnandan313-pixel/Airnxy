@@ -1,5 +1,6 @@
 pub mod anthropic;
 pub mod copilot;
+pub mod ollama;
 pub mod openai_compat;
 pub mod opencode_local;
 pub mod storage;
@@ -17,8 +18,8 @@ use std::time::{Duration, Instant};
 
 pub use types::{
     ChatFunctionCall, ChatMessage, ChatRequest, ChatResponse, ChatToolCall, DeviceCodeResponse,
-    ProviderCallError, ProviderConfig, ProviderKind, ProviderModel, ProviderUpdateInput,
-    ProvidersSnapshot,
+    OllamaStatusSnapshot, ProviderCallError, ProviderConfig, ProviderKind, ProviderModel,
+    ProviderUpdateInput, ProvidersSnapshot,
 };
 
 pub struct ProviderRegistry {
@@ -109,7 +110,9 @@ impl ProviderRegistry {
                     ProviderKind::Anthropic => {
                         let _ = anthropic::list_models(&self.client, &base_url, trimmed).await?;
                     }
-                    ProviderKind::OpencodeLocal | ProviderKind::GithubCopilot => {}
+                    ProviderKind::OllamaLocal
+                    | ProviderKind::OpencodeLocal
+                    | ProviderKind::GithubCopilot => {}
                 }
                 save_secret(input.id.key_name(), trimmed)?;
             }
@@ -213,6 +216,7 @@ impl ProviderRegistry {
         let secret = resolve_secret(kind);
 
         match kind {
+            ProviderKind::OllamaLocal => ollama::list_models(&self.client, &cfg.base_url).await,
             ProviderKind::GithubCopilot => self.copilot.list_models().await,
             ProviderKind::Openrouter | ProviderKind::Gemini | ProviderKind::OpencodeZen => {
                 let key = secret.ok_or_else(|| {
@@ -354,6 +358,9 @@ impl ProviderRegistry {
     ) -> Result<(ChatMessage, String), ProviderCallError> {
         let secret = resolve_secret(cfg.id);
         match cfg.id {
+            ProviderKind::OllamaLocal => {
+                ollama::chat_completions(&self.client, &cfg.base_url, model, req).await
+            }
             ProviderKind::GithubCopilot => {
                 self.copilot
                     .chat_completions(model, &req.messages, &req.tools, req.temperature)
@@ -443,6 +450,21 @@ impl ProviderRegistry {
             .ok_or_else(|| format!("Unknown provider: {}", kind.key_name()))
     }
 
+    pub fn ollama_config(&self) -> Option<ProviderConfig> {
+        self.provider_config(ProviderKind::OllamaLocal).ok()
+    }
+
+    pub async fn ollama_status(&self) -> Result<OllamaStatusSnapshot, String> {
+        let cfg = self.provider_config(ProviderKind::OllamaLocal)?;
+        Ok(ollama::probe_status(
+            &cfg.base_url,
+            &cfg.selected_model,
+            &cfg.vision_model,
+            cfg.enabled,
+        )
+        .await)
+    }
+
     fn current_base_url(&self, kind: ProviderKind) -> String {
         self.provider_config(kind)
             .map(|c| c.base_url)
@@ -459,6 +481,15 @@ fn resolve_secret(kind: ProviderKind) -> Option<String> {
 
 fn hydrate_status_flags(cfg: &mut ProviderConfig, copilot: &CopilotClient) {
     match cfg.id {
+        ProviderKind::OllamaLocal => {
+            cfg.has_secret = false;
+            cfg.connected = ollama::is_endpoint_reachable(&cfg.base_url);
+            cfg.plan = if cfg.connected {
+                Some("Local GPU".to_string())
+            } else {
+                None
+            };
+        }
         ProviderKind::GithubCopilot => {
             cfg.connected = copilot.is_connected();
             cfg.has_secret = cfg.connected;
@@ -468,8 +499,7 @@ fn hydrate_status_flags(cfg: &mut ProviderConfig, copilot: &CopilotClient) {
         }
         ProviderKind::OpencodeLocal => {
             cfg.has_secret = resolve_secret(cfg.id).is_some();
-            // Local OpenCode server can run with or without a password.
-            cfg.connected = !cfg.base_url.trim().is_empty();
+            cfg.connected = ollama::is_endpoint_reachable(&cfg.base_url);
         }
         _ => {
             cfg.has_secret = resolve_secret(cfg.id).is_some();

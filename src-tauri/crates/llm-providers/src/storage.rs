@@ -101,6 +101,7 @@ pub fn delete_secret(account: &str) -> Result<(), String> {
 
 pub fn env_fallback_secret(kind: ProviderKind) -> Option<String> {
     let vars: &[&str] = match kind {
+        ProviderKind::OllamaLocal => &[],
         ProviderKind::GithubCopilot => &["GITHUB_COPILOT_TOKEN"],
         ProviderKind::Openrouter => &["OPENROUTER_API_KEY"],
         ProviderKind::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
