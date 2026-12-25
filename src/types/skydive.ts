@@ -16,6 +16,7 @@ export interface PerceptionRouteEvent {
 }
 
 export type ProviderKind =
+  | 'ollama_local'
   | 'github_copilot'
   | 'openrouter'
   | 'gemini'
@@ -62,6 +63,19 @@ export interface ProvidersSnapshot {
   providers: ProviderConfig[];
   allow_paid_fallback: boolean;
   auto_failover: boolean;
+}
+
+export interface OllamaStatusSnapshot {
+  enabled: boolean;
+  connected: boolean;
+  base_url: string;
+  selected_model: string;
+  vision_model: string;
+  model_installed: boolean;
+  loaded_in_vram: boolean;
+  vram_bytes?: number | null;
+  installed_models: string[];
+  error?: string | null;
 }
 
 export interface DeviceCodeResponse {

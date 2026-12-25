@@ -2,7 +2,7 @@ use crate::grounding::{
     apply_coordinate_grid, crop_zoom_region, extract_json_object, jpeg_to_data_url, preview_chars,
     to_grounded_element, GroundingResult, RawUiElement, RawVisionResponse,
 };
-use crate::ollama::OllamaVisionProvider;
+use crate::ollama::{OllamaVisionConfig, OllamaVisionProvider};
 use llm_providers::{ChatRequest, ProviderRegistry};
 use serde_json::json;
 use std::sync::Arc;
@@ -10,13 +10,16 @@ use std::time::Instant;
 
 pub struct VisionRouter {
     ollama: Option<OllamaVisionProvider>,
+    sync_ollama_from_registry: bool,
     providers: Arc<ProviderRegistry>,
     use_grid_overlay: bool,
 }
 
 impl VisionRouter {
     pub fn new(providers: Arc<ProviderRegistry>) -> Self {
-        Self::with_ollama(providers, OllamaVisionProvider::from_env().ok())
+        let mut router = Self::with_ollama(providers, OllamaVisionProvider::from_env().ok());
+        router.sync_ollama_from_registry = true;
+        router
     }
 
     pub fn with_ollama(
@@ -28,6 +31,7 @@ impl VisionRouter {
             .unwrap_or(true);
         Self {
             ollama,
+            sync_ollama_from_registry: false,
             providers,
             use_grid_overlay,
         }
@@ -35,6 +39,25 @@ impl VisionRouter {
 
     pub fn ollama(&self) -> Option<&OllamaVisionProvider> {
         self.ollama.as_ref()
+    }
+
+    fn effective_ollama(&self) -> Option<OllamaVisionProvider> {
+        if self.sync_ollama_from_registry {
+            if let Some(cfg) = self.providers.ollama_config() {
+                let mut env_cfg = OllamaVisionConfig::from_env();
+                env_cfg.enabled = env_cfg.enabled && cfg.enabled;
+                if !cfg.base_url.trim().is_empty() {
+                    env_cfg.base_url = cfg.base_url.trim().trim_end_matches('/').to_string();
+                }
+                if !cfg.vision_model.trim().is_empty() {
+                    env_cfg.model = cfg.vision_model.trim().to_string();
+                }
+                if let Ok(live) = OllamaVisionProvider::new(env_cfg) {
+                    return Some(live);
+                }
+            }
+        }
+        self.ollama.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -49,11 +72,11 @@ impl VisionRouter {
         zoom_precision: bool,
     ) -> Result<GroundingResult, String> {
         // 1. Local-first Tier 3 fast path via Ollama (250ms preflight guard)
-        if let Some(ref ollama) = self.ollama {
+        if let Some(ollama) = self.effective_ollama() {
             if ollama.is_ready().await {
                 match self
                     .try_locate_via_ollama(
-                        ollama,
+                        &ollama,
                         &jpeg_bytes,
                         origin_x,
                         origin_y,

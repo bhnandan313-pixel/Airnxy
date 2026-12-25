@@ -3,8 +3,8 @@ use copilot_brain::{
     OverlayEvent, OverlayShape, PerceptionRouteEvent,
 };
 use llm_providers::{
-    DeviceCodeResponse, ProviderKind, ProviderModel, ProviderRegistry, ProviderUpdateInput,
-    ProvidersSnapshot,
+    DeviceCodeResponse, OllamaStatusSnapshot, ProviderKind, ProviderModel, ProviderRegistry,
+    ProviderUpdateInput, ProvidersSnapshot,
 };
 use os_engine::{
     inspect_active_window, AbortReason, Actuator, KillSwitch, MouseSpeed, ScreenCapturer,
@@ -348,4 +348,11 @@ pub fn copilot_logout(state: State<'_, OsEngineState>) -> Result<ProvidersSnapsh
 #[tauri::command]
 pub fn reset_model_cooldowns(state: State<'_, OsEngineState>) -> Result<(), String> {
     state.providers.clear_cooldowns()
+}
+
+#[tauri::command]
+pub async fn ollama_status(
+    state: State<'_, OsEngineState>,
+) -> Result<OllamaStatusSnapshot, String> {
+    state.providers.ollama_status().await
 }

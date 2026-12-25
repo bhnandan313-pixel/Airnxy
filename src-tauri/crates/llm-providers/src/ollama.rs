@@ -97,9 +97,9 @@ pub fn is_endpoint_reachable(base_url: &str) -> bool {
         Err(_) => return false,
     };
 
-    addrs
-        .into_iter()
-        .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(TCP_PROBE_TIMEOUT_MS)).is_ok())
+    addrs.into_iter().any(|addr| {
+        TcpStream::connect_timeout(&addr, Duration::from_millis(TCP_PROBE_TIMEOUT_MS)).is_ok()
+    })
 }
 
 /// Queries `/api/tags` and `/api/ps` to report full live Ollama connection & VRAM telemetry.
@@ -297,15 +297,12 @@ pub async fn chat_completions(
         payload["format"] = json!("json");
     }
 
-    let resp = client
-        .post(&url)
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| ProviderCallError::RetryNext {
+    let resp = client.post(&url).json(&payload).send().await.map_err(|e| {
+        ProviderCallError::RetryNext {
             cooldown_secs: 15,
             reason: format!("Ollama local server unreachable at {base_url}: {e}"),
-        })?;
+        }
+    })?;
 
     let status = resp.status();
     if !status.is_success() {
@@ -316,13 +313,13 @@ pub async fn chat_completions(
         });
     }
 
-    let parsed = resp
-        .json::<OllamaChatResponse>()
-        .await
-        .map_err(|e| ProviderCallError::RetryNext {
-            cooldown_secs: 10,
-            reason: format!("Invalid Ollama /api/chat JSON: {e}"),
-        })?;
+    let parsed =
+        resp.json::<OllamaChatResponse>()
+            .await
+            .map_err(|e| ProviderCallError::RetryNext {
+                cooldown_secs: 10,
+                reason: format!("Invalid Ollama /api/chat JSON: {e}"),
+            })?;
 
     let tool_calls: Vec<ChatToolCall> = parsed
         .message

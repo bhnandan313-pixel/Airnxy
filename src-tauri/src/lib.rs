@@ -141,6 +141,7 @@ pub fn run() {
             commands::copilot_complete_login,
             commands::copilot_logout,
             commands::reset_model_cooldowns,
+            commands::ollama_status,
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {

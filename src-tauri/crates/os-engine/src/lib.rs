@@ -2,8 +2,13 @@ pub mod actuator;
 pub mod capture;
 pub mod killswitch;
 pub mod ui_tree;
+pub mod window_manager;
 
 pub use actuator::{Actuator, MouseSpeed};
+pub use window_manager::{
+    focus_window, launch_app, list_open_windows, validate_app_target, LaunchResult,
+    OpenWindowInfo,
+};
 pub use capture::{MonitorGeometry, ScreenCapture, ScreenCapturer};
 pub use killswitch::{AbortReason, KillSwitch};
 pub use ui_tree::{

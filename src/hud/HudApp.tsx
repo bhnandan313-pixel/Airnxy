@@ -23,6 +23,7 @@ import type {
 } from '../types/skydive';
 import { ApprovalBanner } from './components/ApprovalBanner';
 import { ModeIndicator } from './components/ModeIndicator';
+import { OllamaIndicator } from './components/OllamaIndicator';
 import { ProvidersPanel } from './components/ProvidersPanel';
 
 const PRESET_ACCENTS = ['#22d3ee', '#34d399', '#f59e0b', '#f43f5e', '#a78bfa'];
@@ -242,7 +243,10 @@ export function HudApp() {
             </button>
           </div>
 
-          <ModeIndicator />
+          <div className="flex items-center gap-1.5">
+            <OllamaIndicator onClick={() => setShowSettings((v) => !v)} />
+            <ModeIndicator compact />
+          </div>
 
           <button
             type="button"

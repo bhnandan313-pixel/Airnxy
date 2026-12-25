@@ -2,17 +2,21 @@ import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import {
+  Activity,
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  Cpu,
   ExternalLink,
   KeyRound,
   RefreshCw,
   RotateCcw,
   Trash2,
+  XCircle,
 } from 'lucide-react';
 import type {
   DeviceCodeResponse,
+  OllamaStatusSnapshot,
   ProviderConfig,
   ProviderKind,
   ProviderModel,
@@ -20,8 +24,20 @@ import type {
   ProviderUpdateInput,
 } from '../../types/skydive';
 
+function formatVramGb(bytes?: number | null): string | null {
+  if (!bytes || bytes <= 0) return null;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB VRAM`;
+}
+
+function notifyProvidersUpdated() {
+  window.dispatchEvent(new CustomEvent('airnxy:providers-updated'));
+}
+
 export function ProvidersPanel() {
   const [snapshot, setSnapshot] = useState<ProvidersSnapshot | null>(null);
+  const [ollamaLive, setOllamaLive] = useState<OllamaStatusSnapshot | null>(
+    null,
+  );
   const [modelsByProvider, setModelsByProvider] = useState<
     Partial<Record<ProviderKind, ProviderModel[]>>
   >({});
@@ -32,19 +48,41 @@ export function ProvidersPanel() {
     Partial<Record<ProviderKind, string>>
   >({});
   const [deviceFlow, setDeviceFlow] = useState<DeviceCodeResponse | null>(null);
-  const [busyProvider, setBusyProvider] = useState<ProviderKind | 'global' | null>(
-    null,
-  );
+  const [busyProvider, setBusyProvider] = useState<
+    ProviderKind | 'global' | null
+  >(null);
   const [statusMsg, setStatusMsg] = useState('');
+
+  const refreshOllamaStatus = useCallback(async () => {
+    try {
+      const st = await invoke<OllamaStatusSnapshot>('ollama_status');
+      setOllamaLive(st);
+      if (st.connected && st.installed_models.length > 0) {
+        setModelsByProvider((prev) => ({
+          ...prev,
+          ollama_local: st.installed_models.map((name) => ({
+            id: name,
+            name,
+            provider: 'ollama_local',
+            supports_vision: true,
+            is_free: true,
+          })),
+        }));
+      }
+    } catch {
+      setOllamaLive(null);
+    }
+  }, []);
 
   const loadSnapshot = useCallback(async () => {
     try {
       const snap = await invoke<ProvidersSnapshot>('get_providers_snapshot');
       setSnapshot(snap);
+      await refreshOllamaStatus();
     } catch (err) {
       setStatusMsg(`Could not load providers: ${String(err)}`);
     }
-  }, []);
+  }, [refreshOllamaStatus]);
 
   useEffect(() => {
     void loadSnapshot();
@@ -61,6 +99,7 @@ export function ProvidersPanel() {
         autoFailover,
       });
       setSnapshot(next);
+      notifyProvidersUpdated();
       setStatusMsg('Routing preferences updated.');
     } catch (err) {
       setStatusMsg(`Failed updating routing preferences: ${String(err)}`);
@@ -94,6 +133,10 @@ export function ProvidersPanel() {
       if (input.api_key) {
         setApiKeyDrafts((prev) => ({ ...prev, [input.id]: '' }));
       }
+      if (input.id === 'ollama_local') {
+        await refreshOllamaStatus();
+      }
+      notifyProvidersUpdated();
       if (successNote) {
         setStatusMsg(successNote);
       }
@@ -104,9 +147,41 @@ export function ProvidersPanel() {
     }
   };
 
+  const handleTestOllamaConnection = async (baseUrl: string) => {
+    setBusyProvider('ollama_local');
+    try {
+      const next = await invoke<ProvidersSnapshot>('update_provider', {
+        input: { id: 'ollama_local', base_url: baseUrl.trim() },
+      });
+      setSnapshot(next);
+      const st = await invoke<OllamaStatusSnapshot>('ollama_status');
+      setOllamaLive(st);
+      notifyProvidersUpdated();
+      if (st.connected) {
+        const list = await invoke<ProviderModel[]>('list_provider_models', {
+          kind: 'ollama_local',
+        });
+        setModelsByProvider((prev) => ({ ...prev, ollama_local: list }));
+        setStatusMsg(
+          `Ollama connected at ${st.base_url} (${list.length} local model${list.length === 1 ? '' : 's'} found).`,
+        );
+      } else {
+        setStatusMsg(
+          st.error ?? `Ollama is offline at ${st.base_url}. Run 'ollama serve'.`,
+        );
+      }
+    } catch (err) {
+      setStatusMsg(`Ollama check failed: ${String(err)}`);
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
   const handleMovePriority = async (cfg: ProviderConfig, delta: -1 | 1) => {
     if (!snapshot) return;
-    const sorted = [...snapshot.providers].sort((a, b) => a.priority - b.priority);
+    const sorted = [...snapshot.providers].sort(
+      (a, b) => a.priority - b.priority,
+    );
     const idx = sorted.findIndex((p) => p.id === cfg.id);
     const swapIdx = idx + delta;
     if (idx < 0 || swapIdx < 0 || swapIdx >= sorted.length) return;
@@ -121,6 +196,7 @@ export function ProvidersPanel() {
         input: { id: neighbor.id, priority: cfg.priority },
       });
       setSnapshot(next);
+      notifyProvidersUpdated();
     } catch (err) {
       setStatusMsg(`Could not reorder priority: ${String(err)}`);
     } finally {
@@ -135,6 +211,10 @@ export function ProvidersPanel() {
         kind,
       });
       setModelsByProvider((prev) => ({ ...prev, [kind]: list }));
+      if (kind === 'ollama_local') {
+        await refreshOllamaStatus();
+      }
+      notifyProvidersUpdated();
       setStatusMsg(`Loaded ${list.length} models for ${kind}.`);
     } catch (err) {
       setStatusMsg(`Could not load models: ${String(err)}`);
@@ -155,6 +235,7 @@ export function ProvidersPanel() {
       if (kind === 'github_copilot') {
         setDeviceFlow(null);
       }
+      notifyProvidersUpdated();
       setStatusMsg(`Credentials removed for ${kind}.`);
     } catch (err) {
       setStatusMsg(`Failed removing credentials: ${String(err)}`);
@@ -172,7 +253,9 @@ export function ProvidersPanel() {
       try {
         await openUrl(flow.verification_uri);
       } catch {
-        setStatusMsg(`Open ${flow.verification_uri} and enter ${flow.user_code}`);
+        setStatusMsg(
+          `Open ${flow.verification_uri} and enter ${flow.user_code}`,
+        );
       }
     } catch (err) {
       setStatusMsg(`Could not start GitHub device flow: ${String(err)}`);
@@ -193,6 +276,7 @@ export function ProvidersPanel() {
       });
       setSnapshot(next);
       setDeviceFlow(null);
+      notifyProvidersUpdated();
       setStatusMsg('GitHub Copilot connected!');
       const list = await invoke<ProviderModel[]>('list_provider_models', {
         kind: 'github_copilot',
@@ -284,11 +368,20 @@ export function ProvidersPanel() {
         const models = modelsByProvider[cfg.id] ?? [];
         const keyDraft = apiKeyDrafts[cfg.id] ?? '';
         const urlDraft = baseUrlDrafts[cfg.id] ?? cfg.base_url;
+        const isOllama = cfg.id === 'ollama_local';
+        const ollamaConnected = isOllama
+          ? (ollamaLive?.connected ?? cfg.connected)
+          : cfg.connected;
+        const vramText = isOllama ? formatVramGb(ollamaLive?.vram_bytes) : null;
 
         return (
           <section
             key={cfg.id}
-            className="rounded-2xl border border-white/10 bg-white/[0.03] p-2.5 backdrop-blur-md"
+            className={`rounded-2xl border p-2.5 backdrop-blur-md ${
+              isOllama && ollamaConnected
+                ? 'border-emerald-400/30 bg-emerald-500/[0.04]'
+                : 'border-white/10 bg-white/[0.03]'
+            }`}
           >
             <div className="flex items-center justify-between gap-2">
               <div className="flex min-w-0 items-center gap-2">
@@ -306,24 +399,33 @@ export function ProvidersPanel() {
                   className="accent-cyan-400"
                 />
                 <div className="min-w-0">
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span className="truncate font-semibold text-slate-100">
                       {index + 1}. {cfg.label}
                     </span>
-                    {cfg.connected ? (
+                    {ollamaConnected ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[9px] font-semibold text-emerald-300">
                         <CheckCircle2 className="h-2.5 w-2.5" />
-                        {cfg.plan ? `Connected · ${cfg.plan}` : 'Ready'}
+                        {isOllama
+                          ? ollamaLive?.loaded_in_vram
+                            ? `Connected · Hot in GPU${vramText ? ` (${vramText})` : ''}`
+                            : 'Connected · Listening'
+                          : cfg.plan
+                            ? `Connected · ${cfg.plan}`
+                            : 'Connected'}
                       </span>
                     ) : (
-                      <span className="rounded-full bg-slate-800 px-2 py-0.5 text-[9px] text-slate-400">
-                        Not connected
+                      <span className="inline-flex items-center gap-1 rounded-full bg-rose-500/15 px-2 py-0.5 text-[9px] font-semibold text-rose-300">
+                        <XCircle className="h-2.5 w-2.5" />
+                        {isOllama ? 'Disconnected (Offline)' : 'Not connected'}
                       </span>
                     )}
                   </div>
-                  {cfg.last_error && (
-                    <p className="mt-0.5 truncate text-[10px] text-rose-300">
-                      {cfg.last_error}
+                  {(cfg.last_error || (isOllama && ollamaLive?.error)) && (
+                    <p className="mt-0.5 truncate text-[10px] text-amber-300">
+                      {isOllama
+                        ? (ollamaLive?.error ?? cfg.last_error)
+                        : cfg.last_error}
                     </p>
                   )}
                 </div>
@@ -348,12 +450,20 @@ export function ProvidersPanel() {
                 >
                   <ArrowDown className="h-3 w-3" />
                 </button>
-                {cfg.connected && (
+                {(ollamaConnected || isOllama) && (
                   <button
                     type="button"
-                    title="Load available models"
+                    title={
+                      isOllama
+                        ? 'Test Ollama connection & reload models'
+                        : 'Load available models'
+                    }
                     disabled={isBusy}
-                    onClick={() => void handleLoadModels(cfg.id)}
+                    onClick={() =>
+                      isOllama
+                        ? void handleTestOllamaConnection(urlDraft)
+                        : void handleLoadModels(cfg.id)
+                    }
                     className="rounded border border-white/10 p-1 text-slate-300 hover:border-cyan-400/50 hover:text-cyan-200 disabled:opacity-40"
                   >
                     <RefreshCw className="h-3 w-3" />
@@ -372,6 +482,55 @@ export function ProvidersPanel() {
                 )}
               </div>
             </div>
+
+            {/* Dedicated Local Ollama Server & GPU Status Strip */}
+            {isOllama && (
+              <div className="mt-2 space-y-1.5">
+                <div className="flex items-center justify-between rounded-xl border border-white/10 bg-slate-950/60 px-2.5 py-1.5 text-[10px]">
+                  <div className="flex items-center gap-1.5 text-slate-300">
+                    <Cpu className="h-3.5 w-3.5 text-cyan-300" />
+                    <span>
+                      {ollamaConnected
+                        ? ollamaLive?.model_installed
+                          ? `Listening on ${ollamaLive.base_url} · ${ollamaLive.installed_models.length} pulled model(s)`
+                          : `Server reachable, but '${cfg.selected_model}' not pulled`
+                        : `No Ollama listener on ${urlDraft}`}
+                    </span>
+                  </div>
+                  <span
+                    className={`inline-flex items-center gap-1 font-mono font-bold ${
+                      ollamaConnected ? 'text-emerald-300' : 'text-rose-300'
+                    }`}
+                  >
+                    <Activity className="h-3 w-3" />
+                    {ollamaConnected ? 'ONLINE' : 'OFFLINE'}
+                  </span>
+                </div>
+
+                <div className="flex gap-1.5">
+                  <input
+                    type="url"
+                    value={urlDraft}
+                    onChange={(e) =>
+                      setBaseUrlDrafts((prev) => ({
+                        ...prev,
+                        [cfg.id]: e.target.value,
+                      }))
+                    }
+                    placeholder="http://127.0.0.1:11434"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-[11px] text-slate-200 outline-none focus:border-cyan-400/60"
+                  />
+                  <button
+                    type="button"
+                    disabled={isBusy || !urlDraft.trim()}
+                    onClick={() => void handleTestOllamaConnection(urlDraft)}
+                    className="rounded-lg bg-cyan-500/15 px-2.5 py-1 text-[10px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+                  >
+                    {isBusy ? 'Checking…' : 'Test & Sync'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* GitHub Copilot Device Flow */}
             {cfg.id === 'github_copilot' && !cfg.connected && (
@@ -411,8 +570,8 @@ export function ProvidersPanel() {
               </div>
             )}
 
-            {/* API Key / Server URL Configuration for non-Copilot providers */}
-            {cfg.id !== 'github_copilot' && (
+            {/* API Key / Server URL Configuration for cloud & OpenCode providers */}
+            {cfg.id !== 'github_copilot' && cfg.id !== 'ollama_local' && (
               <div className="mt-2 space-y-1.5">
                 {cfg.id === 'opencode_local' && (
                   <div className="flex gap-1.5">
