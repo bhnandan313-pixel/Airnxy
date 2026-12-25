@@ -24,7 +24,9 @@ pub fn validate_app_target(raw: &str) -> Result<String, String> {
     if trimmed.starts_with('-') {
         return Err("app name cannot start with '-'".to_string());
     }
-    const FORBIDDEN: &[char] = &['&', '|', ';', '>', '<', '`', '$', '^', '\n', '\r', '"', '\''];
+    const FORBIDDEN: &[char] = &[
+        '&', '|', ';', '>', '<', '`', '$', '^', '\n', '\r', '"', '\'',
+    ];
     if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
         return Err("app name contains forbidden shell characters".to_string());
     }

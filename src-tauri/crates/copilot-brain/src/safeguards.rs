@@ -89,6 +89,7 @@ pub fn is_mutative_action(action: &ToolAction) -> bool {
     !matches!(
         action,
         ToolAction::InspectUiTree
+            | ToolAction::ListOpenWindows
             | ToolAction::LocateOnScreen { .. }
             | ToolAction::ShowArrowNote { .. }
             | ToolAction::ShowCircleHighlight { .. }
@@ -227,6 +228,24 @@ pub fn evaluate_action(
     }
 
     match action {
+        ToolAction::ListOpenWindows => SafeguardDecision::Allow,
+        ToolAction::FocusWindow { .. } => {
+            if is_act_mode {
+                SafeguardDecision::Allow
+            } else {
+                SafeguardDecision::Block("focus_window is only available in Act Mode.".to_string())
+            }
+        }
+        ToolAction::LaunchApp { app_name } => {
+            if !is_act_mode {
+                SafeguardDecision::Block("launch_app is only available in Act Mode.".to_string())
+            } else {
+                match os_engine::validate_app_target(app_name) {
+                    Ok(_) => SafeguardDecision::Allow,
+                    Err(reason) => SafeguardDecision::Block(reason),
+                }
+            }
+        }
         ToolAction::BrowserOpen { url } => {
             if let Err(reason) = validate_url_policy(url, allowed_domains) {
                 return SafeguardDecision::Block(reason);
@@ -529,6 +548,52 @@ mod tests {
         };
         assert!(matches!(
             evaluate_action(&click, false, &[], None, None),
+            SafeguardDecision::Block(_)
+        ));
+    }
+
+    #[test]
+    fn window_tools_follow_mode_and_validation_rules() {
+        let list = ToolAction::ListOpenWindows;
+        assert!(matches!(
+            evaluate_action(&list, false, &[], None, None),
+            SafeguardDecision::Allow
+        ));
+        assert!(matches!(
+            evaluate_action(&list, true, &[], None, None),
+            SafeguardDecision::Allow
+        ));
+
+        let focus = ToolAction::FocusWindow {
+            query: "chrome".into(),
+            hwnd: None,
+        };
+        assert!(matches!(
+            evaluate_action(&focus, false, &[], None, None),
+            SafeguardDecision::Block(_)
+        ));
+        assert!(matches!(
+            evaluate_action(&focus, true, &[], None, None),
+            SafeguardDecision::Allow
+        ));
+
+        let launch = ToolAction::LaunchApp {
+            app_name: "chrome".into(),
+        };
+        assert!(matches!(
+            evaluate_action(&launch, false, &[], None, None),
+            SafeguardDecision::Block(_)
+        ));
+        assert!(matches!(
+            evaluate_action(&launch, true, &[], None, None),
+            SafeguardDecision::Allow
+        ));
+
+        let inject = ToolAction::LaunchApp {
+            app_name: "chrome && calc".into(),
+        };
+        assert!(matches!(
+            evaluate_action(&inject, true, &[], None, None),
             SafeguardDecision::Block(_)
         ));
     }

@@ -167,6 +167,9 @@ impl RunRouteTracker {
                 self.used_browser = true;
             }
             ToolAction::InspectUiTree
+            | ToolAction::ListOpenWindows
+            | ToolAction::FocusWindow { .. }
+            | ToolAction::LaunchApp { .. }
             | ToolAction::ClickUiElement { .. }
             | ToolAction::SetUiText { .. }
             | ToolAction::Click { .. }
@@ -292,6 +295,18 @@ impl AgentEngine {
                 .ok()
                 .flatten();
 
+        let open_windows_context = tokio::task::spawn_blocking(
+            os_engine::window_manager::list_open_windows,
+        )
+        .await
+        .map(|result| match result {
+            Ok(windows) => format_open_windows(&windows),
+            Err(error) => format!("OPEN WINDOWS (global desktop, t=0):\n(unavailable: {error})"),
+        })
+        .unwrap_or_else(|error| {
+            format!("OPEN WINDOWS (global desktop, t=0):\n(unavailable: task join error: {error})")
+        });
+
         let mut tracker = RunRouteTracker::default();
         let mut browser_context = String::new();
         let wants_browser = prompt_mentions_browser(&prompt)
@@ -363,7 +378,7 @@ impl AgentEngine {
             json!({
                 "role": "user",
                 "content": format!(
-                    "User goal: {prompt}\n\n{ui_summary}{browser_context}"
+                    "User goal: {prompt}\n\n{ui_summary}{browser_context}\n\n{open_windows_context}"
                 )
             }),
         ];
@@ -548,6 +563,68 @@ impl AgentEngine {
                     }
                     Ok(Err(e)) => json!({ "ok": false, "error": e }),
                     Err(e) => json!({ "ok": false, "error": format!("UIA task panic: {e}") }),
+                }
+            }
+            ToolAction::ListOpenWindows => {
+                let res =
+                    tokio::task::spawn_blocking(os_engine::window_manager::list_open_windows).await;
+                match res {
+                    Ok(Ok(windows)) => json!({ "ok": true, "windows": windows }),
+                    Ok(Err(e)) => json!({ "ok": false, "error": e }),
+                    Err(e) => json!({ "ok": false, "error": format!("Task join error: {e}") }),
+                }
+            }
+            ToolAction::FocusWindow { query, hwnd } => {
+                emit_event(AgentEvent::Status {
+                    stage: "acting".to_string(),
+                    message: format!("Focusing window '{query}'..."),
+                });
+                let query_for_task = query.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    os_engine::window_manager::focus_window(&query_for_task, hwnd)
+                })
+                .await;
+                match res {
+                    Ok(Ok(window)) => {
+                        sleep(Duration::from_millis(250)).await;
+                        self.attach_native_observation(
+                            json!({ "ok": true, "window": window }),
+                            geom,
+                            latest_ui,
+                        )
+                        .await
+                    }
+                    Ok(Err(e)) => json!({ "ok": false, "error": e }),
+                    Err(e) => json!({ "ok": false, "error": format!("Task join error: {e}") }),
+                }
+            }
+            ToolAction::LaunchApp { app_name } => {
+                emit_event(AgentEvent::Status {
+                    stage: "acting".to_string(),
+                    message: format!("Launching '{app_name}'..."),
+                });
+                let app_for_task = app_name.clone();
+                let res = tokio::task::spawn_blocking(move || {
+                    os_engine::window_manager::launch_app(&app_for_task)
+                })
+                .await;
+                match res {
+                    Ok(Ok(launch)) => {
+                        let delay_ms = if launch.action == "launched" {
+                            700
+                        } else {
+                            250
+                        };
+                        sleep(Duration::from_millis(delay_ms)).await;
+                        self.attach_native_observation(
+                            json!({ "ok": true, "result": launch }),
+                            geom,
+                            latest_ui,
+                        )
+                        .await
+                    }
+                    Ok(Err(e)) => json!({ "ok": false, "error": e }),
+                    Err(e) => json!({ "ok": false, "error": format!("Task join error: {e}") }),
                 }
             }
             ToolAction::LocateOnScreen {
@@ -1240,8 +1317,40 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     format!("{truncated}\n...[truncated]")
 }
 
+fn format_open_windows(windows: &[os_engine::OpenWindowInfo]) -> String {
+    if windows.is_empty() {
+        return "OPEN WINDOWS (global desktop, t=0):\n(none reported)".to_string();
+    }
+    let mut lines = vec!["OPEN WINDOWS (global desktop, t=0):".to_string()];
+    for window in windows.iter().take(20) {
+        if window.process_name.is_empty() {
+            lines.push(format!("- {} (hwnd={})", window.title, window.hwnd));
+        } else {
+            lines.push(format!(
+                "- [{}] {} (hwnd={})",
+                window.process_name, window.title, window.hwnd
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+const SMART_MULTI_STEP_PLANNING_RULES: &str = "SMART MULTI-STEP PLANNING RULES (FOLLOW IN STRICT ORDER):\n\
+1. NEVER type a website URL or app name into an unrelated search bar on the currently focused screen.\n\
+2. FOR WEBSITES & WEB APPS (e.g., YouTube, Gmail, GitHub, ChatGPT, Google):\n\
+   - First check `open_windows` (or active browser tabs).\n\
+   - If the site is already open in a browser window, call `focus_window` or switch to that tab.\n\
+   - Otherwise, call `browser_open` with the direct URL (e.g., \"https://www.youtube.com\"). Do NOT hunt for a Chrome icon or use the Start menu—`browser_open` automatically attaches to Chrome or launches a browser.\n\
+3. FOR DESKTOP APPS (e.g., Chrome, VS Code, Notepad, Spotify, File Explorer):\n\
+   - Check `open_windows` first. If already running, call `focus_window`.\n\
+   - If not running, call `launch_app(app_name)` directly. Never click the Windows Start button to search for apps.\n\
+4. FOR MULTI-STEP GOALS (e.g., \"open YouTube and play lofi\"):\n\
+   - Step 1: Complete navigation or app launch first (`browser_open` / `launch_app` / `focus_window`).\n\
+   - Step 2: Read the fresh post-action snapshot.\n\
+   - Step 3: Execute the follow-up actions (search, fill, click) until the entire user goal is verified complete.";
+
 fn build_system_prompt(mode: AgentMode) -> String {
-    match mode {
+    let base = match mode {
         AgentMode::Guide => concat!(
             "You are Airnxy in GUIDE mode (read-only visual coach).\n",
             "Inspect the screen using inspect_ui_tree, browser_snapshot, or locate_on_screen, ",
@@ -1258,12 +1367,34 @@ fn build_system_prompt(mode: AgentMode) -> String {
             "Verify your action succeeded from tool output before declaring completion. Keep final replies concise."
         )
         .to_string(),
-    }
+    };
+    format!("{base}\n{SMART_MULTI_STEP_PLANNING_RULES}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::looks_like_false_success_claim;
+    use super::{
+        build_system_prompt, format_open_windows, looks_like_false_success_claim, AgentMode,
+    };
+
+    #[test]
+    fn open_windows_context_and_planner_rules_are_present() {
+        let windows = vec![os_engine::OpenWindowInfo {
+            hwnd: 12345,
+            pid: 42,
+            title: "YouTube - Google Chrome".to_string(),
+            process_name: "chrome.exe".to_string(),
+        }];
+        let formatted = format_open_windows(&windows);
+        assert!(formatted.contains("- [chrome.exe] YouTube - Google Chrome (hwnd=12345)"));
+
+        let prompt = build_system_prompt(AgentMode::Act);
+        assert!(prompt.contains("SMART MULTI-STEP PLANNING RULES (FOLLOW IN STRICT ORDER):"));
+        assert!(
+            prompt.contains("NEVER type a website URL or app name into an unrelated search bar")
+        );
+        assert!(prompt.contains("launch_app(app_name)"));
+    }
 
     #[test]
     fn detects_unverified_success_claims_without_flagging_honest_failure_reports() {

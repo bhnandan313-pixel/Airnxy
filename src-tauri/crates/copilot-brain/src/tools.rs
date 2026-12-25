@@ -6,6 +6,16 @@ use serde_json::{json, Value};
 pub enum ToolAction {
     // Perception
     InspectUiTree,
+    ListOpenWindows,
+    FocusWindow {
+        #[serde(default)]
+        query: String,
+        #[serde(default)]
+        hwnd: Option<isize>,
+    },
+    LaunchApp {
+        app_name: String,
+    },
     LocateOnScreen {
         query: String,
         #[serde(default)]
@@ -207,6 +217,11 @@ pub fn tool_definitions(is_act_mode: bool) -> Vec<Value> {
             json!({ "type": "object", "properties": {} }),
         ),
         fn_schema(
+            "list_open_windows",
+            "List all currently open visible desktop windows (title, process_name, hwnd). Use this to check if an app or browser is already running.",
+            json!({ "type": "object", "properties": {} }),
+        ),
+        fn_schema(
             "browser_snapshot",
             "Read the current webpage accessibility snapshot with interactive element refs (e.g., e1, e2) via Vercel Labs agent-browser.",
             json!({
@@ -220,6 +235,29 @@ pub fn tool_definitions(is_act_mode: bool) -> Vec<Value> {
 
     if is_act_mode {
         tools.extend(vec![
+            fn_schema(
+                "focus_window",
+                "Bring an already-open desktop window to the foreground by title, process name, or hwnd.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Window title or process name substring to match (e.g. 'YouTube' or 'chrome.exe')." },
+                        "hwnd": { "type": "integer", "description": "Optional window handle from list_open_windows; takes precedence over query." }
+                    },
+                    "required": ["query"]
+                }),
+            ),
+            fn_schema(
+                "launch_app",
+                "Focus an app if already running, or launch it directly (e.g. 'chrome', 'vscode', 'notepad', 'spotify'). Never click the Start menu to open apps.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "app_name": { "type": "string", "description": "App name or alias to focus or launch (e.g. 'chrome', 'vscode', 'notepad', 'spotify')." }
+                    },
+                    "required": ["app_name"]
+                }),
+            ),
             fn_schema(
                 "browser_open",
                 "Navigate the browser to a URL via agent-browser and return the interactive snapshot.",
@@ -413,6 +451,7 @@ fn fn_schema(name: &str, description: &str, parameters: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{parse_tool_call, tool_definitions, ToolAction};
+    use serde_json::Value;
 
     #[test]
     fn parses_browser_and_os_tool_calls() {
@@ -423,5 +462,35 @@ mod tests {
         let guide_tools = tool_definitions(false);
         let act_tools = tool_definitions(true);
         assert!(act_tools.len() > guide_tools.len());
+    }
+
+    fn has_tool(tools: &[Value], name: &str) -> bool {
+        tools.iter().any(|tool| {
+            tool["function"]["name"]
+                .as_str()
+                .is_some_and(|tool_name| tool_name == name)
+        })
+    }
+
+    #[test]
+    fn window_tools_parse_and_are_classified_by_mode() {
+        let list = parse_tool_call("list_open_windows", "").unwrap();
+        assert!(matches!(list, ToolAction::ListOpenWindows));
+
+        let focus = parse_tool_call("focus_window", r#"{"query":"chrome"}"#).unwrap();
+        assert!(matches!(focus, ToolAction::FocusWindow { .. }));
+
+        let launch = parse_tool_call("launch_app", r#"{"app_name":"vscode"}"#).unwrap();
+        assert!(matches!(launch, ToolAction::LaunchApp { .. }));
+
+        let guide_tools = tool_definitions(false);
+        assert!(has_tool(&guide_tools, "list_open_windows"));
+        assert!(!has_tool(&guide_tools, "focus_window"));
+        assert!(!has_tool(&guide_tools, "launch_app"));
+
+        let act_tools = tool_definitions(true);
+        assert!(has_tool(&act_tools, "list_open_windows"));
+        assert!(has_tool(&act_tools, "focus_window"));
+        assert!(has_tool(&act_tools, "launch_app"));
     }
 }
