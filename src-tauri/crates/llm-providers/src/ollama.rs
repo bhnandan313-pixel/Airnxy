@@ -430,8 +430,13 @@ pub async fn chat_completions_with_timeout(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        let cooldown_secs = if is_context_length_400(status, &body) {
+            0
+        } else {
+            20
+        };
         return Err(ProviderCallError::RetryNext {
-            cooldown_secs: 20,
+            cooldown_secs,
             reason: format!("Ollama HTTP {status}: {body}"),
         });
     }
@@ -487,8 +492,13 @@ pub async fn chat_completions_stream(
     let status = resp.status();
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
+        let cooldown_secs = if is_context_length_400(status, &body) {
+            0
+        } else {
+            20
+        };
         return Err(ProviderCallError::RetryNext {
-            cooldown_secs: 20,
+            cooldown_secs,
             reason: format!("Ollama HTTP {status}: {body}"),
         });
     }
@@ -574,6 +584,14 @@ pub async fn chat_completions_stream(
     ))
 }
 
+fn is_context_length_400(status: reqwest::StatusCode, body: &str) -> bool {
+    if status != reqwest::StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let lower = body.to_lowercase();
+    lower.contains("longer than") || lower.contains("context length") || lower.contains("too long")
+}
+
 pub fn build_ollama_payload(model: &str, chat_req: &ChatRequest, stream: bool) -> Value {
     let ollama_messages = convert_messages_to_ollama(&chat_req.messages);
     let has_images = ollama_messages.iter().any(|m| {
@@ -587,7 +605,7 @@ pub fn build_ollama_payload(model: &str, chat_req: &ChatRequest, stream: bool) -
     let default_ctx = if is_vision_req || chat_req.tools.is_empty() {
         OLLAMA_VISION_NUM_CTX
     } else {
-        6144u32
+        8192u32
     };
     let num_ctx = if is_vision_req {
         OLLAMA_VISION_NUM_CTX

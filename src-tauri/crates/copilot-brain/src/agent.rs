@@ -20,6 +20,9 @@ use uuid::Uuid;
 use vision_router::{norm_to_screen_px, VisionRouter};
 
 const MAX_AGENT_STEPS: usize = 14;
+const MAX_TOOL_RESULT_CHARS: usize = 3800;
+const NORMAL_HISTORY_CHAR_BUDGET: usize = 14_000;
+const AGGRESSIVE_HISTORY_CHAR_BUDGET: usize = 7_500;
 
 fn default_true() -> bool {
     true
@@ -635,16 +638,37 @@ impl AgentEngine {
                 model: active_model.clone(),
             });
 
-            let response = self
+            let compacted = compact_messages_for_budget(&messages, NORMAL_HISTORY_CHAR_BUDGET, 2);
+            let response = match self
                 .providers
                 .chat(ChatRequest {
-                    messages: messages.clone(),
+                    messages: compacted,
                     tools: tools.clone(),
                     temperature: 0.1,
                     is_vision: false,
                     prefer_precision_model: false,
                 })
-                .await?;
+                .await
+            {
+                Ok(resp) => resp,
+                Err(first_err) if is_context_length_error(&first_err) => {
+                    let aggressive =
+                        compact_messages_for_budget(&messages, AGGRESSIVE_HISTORY_CHAR_BUDGET, 1);
+                    let resp = self
+                        .providers
+                        .chat(ChatRequest {
+                            messages: aggressive.clone(),
+                            tools: tools.clone(),
+                            temperature: 0.1,
+                            is_vision: false,
+                            prefer_precision_model: false,
+                        })
+                        .await?;
+                    messages = aggressive;
+                    resp
+                }
+                Err(err) => return Err(err),
+            };
 
             if self.killswitch.is_aborted() {
                 return Ok(());
@@ -793,7 +817,7 @@ impl AgentEngine {
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tc.id,
-                    "content": truncate_chars(&tool_output.to_string(), 6500)
+                    "content": truncate_chars(&tool_output.to_string(), MAX_TOOL_RESULT_CHARS)
                 }));
 
                 if !self
@@ -1939,12 +1963,158 @@ fn build_system_prompt(mode: AgentMode) -> String {
     format!("{base}\n{SMART_MULTI_STEP_PLANNING_RULES}")
 }
 
+fn is_context_length_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    [
+        "longer than",
+        "context length",
+        "context_length",
+        "too many tokens",
+        "maximum context",
+        "prompt is too long",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn compact_tool_content(raw: &str) -> String {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw) {
+        let ok = parsed.get("ok").and_then(Value::as_bool);
+        let err_opt = parsed
+            .get("error")
+            .or_else(|| parsed.get("message"))
+            .and_then(Value::as_str);
+        if ok == Some(false) || err_opt.is_some() {
+            let err_summary = err_opt.unwrap_or("tool returned ok=false");
+            return json!({
+                "ok": false,
+                "pruned": true,
+                "error": truncate_chars(err_summary, 180)
+            })
+            .to_string();
+        }
+    }
+    json!({
+        "ok": true,
+        "pruned": true,
+        "note": "older observation omitted to fit context window"
+    })
+    .to_string()
+}
+
+fn trim_initial_user_context(content: &str, max_chars: usize) -> String {
+    if content.chars().count() <= max_chars {
+        return content.to_string();
+    }
+    let suffix = "\n[initial screen snapshot pruned; rely on latest tool observations]";
+    let first_line_end = content.find('\n').unwrap_or(content.len());
+    let first_line = &content[..first_line_end];
+    let first_len = first_line.chars().count();
+    let suffix_len = suffix.chars().count();
+
+    if first_len + suffix_len >= max_chars {
+        let mut trimmed: String = content
+            .chars()
+            .take(max_chars.saturating_sub(suffix_len))
+            .collect();
+        trimmed.push_str(suffix);
+        return trimmed;
+    }
+
+    let remaining = max_chars - suffix_len;
+    let mut trimmed: String = content.chars().take(remaining).collect();
+    trimmed.push_str(suffix);
+    trimmed
+}
+
+fn estimate_messages_chars(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .map(|m| {
+            let content_len = m
+                .get("content")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().count())
+                .unwrap_or(0);
+            let tool_calls_len = m
+                .get("tool_calls")
+                .filter(|v| !v.is_null())
+                .map(|v| v.to_string().chars().count())
+                .unwrap_or(0);
+            content_len + tool_calls_len
+        })
+        .sum()
+}
+
+fn compact_messages_for_budget(
+    messages: &[Value],
+    max_total_chars: usize,
+    keep_full_tool_results: usize,
+) -> Vec<Value> {
+    let mut out = messages.to_vec();
+
+    // 1. Prune older tool observations while preserving the latest `keep_full_tool_results`.
+    let tool_indices: Vec<usize> = out
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| (m.get("role").and_then(Value::as_str) == Some("tool")).then_some(i))
+        .collect();
+
+    if tool_indices.len() > keep_full_tool_results {
+        let cutoff = tool_indices.len() - keep_full_tool_results;
+        for &idx in &tool_indices[..cutoff] {
+            let compacted = out[idx]
+                .get("content")
+                .and_then(Value::as_str)
+                .map(compact_tool_content)
+                .unwrap_or_else(|| compact_tool_content(""));
+            if let Some(obj) = out[idx].as_object_mut() {
+                obj.insert("content".to_string(), Value::String(compacted));
+            }
+        }
+    }
+
+    // 2. Trim verbose initial screen/UIA context on the first user message if still over budget.
+    if estimate_messages_chars(&out) > max_total_chars && out.len() > 2 {
+        let initial_cap = if max_total_chars <= AGGRESSIVE_HISTORY_CHAR_BUDGET {
+            500
+        } else {
+            1200
+        };
+        if let Some(content) = out[1].get("content").and_then(Value::as_str) {
+            let trimmed = trim_initial_user_context(content, initial_cap);
+            if let Some(obj) = out[1].as_object_mut() {
+                obj.insert("content".to_string(), Value::String(trimmed));
+            }
+        }
+    }
+
+    // 3. Drop the oldest turn groups (assistant + its following tool messages) starting at index 2.
+    while estimate_messages_chars(&out) > max_total_chars && out.len() > 4 {
+        let mut group_end = 3; // Remove out[2] at minimum.
+        while group_end < out.len()
+            && out[group_end].get("role").and_then(Value::as_str) == Some("tool")
+        {
+            group_end += 1;
+        }
+        // Always keep system prompt, user goal, and at least the latest turn.
+        if out.len().saturating_sub(group_end - 2) <= 2 {
+            break;
+        }
+        out.drain(2..group_end);
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         build_failover_event, build_system_prompt, build_system_prompt_with_instructions,
-        format_open_windows, looks_like_false_success_claim, ActionStepRecord, AgentEngine,
-        AgentEvent, AgentMode, AgentRunOptions,
+        compact_messages_for_budget, estimate_messages_chars, format_open_windows,
+        is_context_length_error, looks_like_false_success_claim, ActionStepRecord, AgentEngine,
+        AgentEvent, AgentMode, AgentRunOptions, AGGRESSIVE_HISTORY_CHAR_BUDGET,
+        NORMAL_HISTORY_CHAR_BUDGET,
     };
     use crate::browser_mcp::BrowserMcpClient;
     use crate::safeguards::ApprovalBroker;
@@ -1952,6 +2122,7 @@ mod tests {
         ChatMessage, ChatResponse, FailoverNotice, ProviderKind, ProviderRegistry,
     };
     use os_engine::{Actuator, KillSwitch, MonitorGeometry, PauseReason};
+    use serde_json::{json, Value};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use vision_router::VisionRouter;
@@ -2173,5 +2344,134 @@ mod tests {
             }
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    #[test]
+    fn compacts_stale_tool_snapshots_while_keeping_recent_observations() {
+        let big_payload = json!({
+            "ok": true,
+            "snapshot": "button ".repeat(550)
+        })
+        .to_string();
+
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "system prompt" }),
+            json!({ "role": "user", "content": "User goal: open youtube and play lofi\n\ninitial ui" }),
+        ];
+
+        for i in 1..=6 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": format!("call_{i}"),
+                    "type": "function",
+                    "function": { "name": "browser_snapshot", "arguments": "{}" }
+                }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{i}"),
+                "content": big_payload.clone()
+            }));
+        }
+
+        let compacted = compact_messages_for_budget(&msgs, NORMAL_HISTORY_CHAR_BUDGET, 2);
+        assert_eq!(compacted[0]["role"], "system");
+        assert!(compacted[1]["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("User goal: open youtube and play lofi"));
+
+        let tool_msgs: Vec<&Value> = compacted
+            .iter()
+            .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+            .collect();
+        assert!(tool_msgs.len() >= 2);
+        // Latest 2 tool results stay intact.
+        for recent in tool_msgs.iter().rev().take(2) {
+            let parsed: Value = serde_json::from_str(recent["content"].as_str().unwrap()).unwrap();
+            assert!(parsed.get("snapshot").is_some());
+            assert!(parsed.get("pruned").is_none());
+        }
+        // Older tool results are pruned.
+        for older in tool_msgs.iter().take(tool_msgs.len() - 2) {
+            let parsed: Value = serde_json::from_str(older["content"].as_str().unwrap()).unwrap();
+            assert_eq!(parsed["pruned"], true);
+        }
+        assert!(estimate_messages_chars(&compacted) <= NORMAL_HISTORY_CHAR_BUDGET);
+    }
+
+    #[test]
+    fn aggressive_compaction_drops_oldest_turns_without_orphaning_tool_messages() {
+        let big_payload = json!({
+            "ok": true,
+            "snapshot": "node ".repeat(700)
+        })
+        .to_string();
+
+        let mut msgs = vec![
+            json!({ "role": "system", "content": "sys" }),
+            json!({
+                "role": "user",
+                "content": format!("User goal: click play\n\n{}", "ui line\n".repeat(400))
+            }),
+        ];
+
+        for i in 1..=8 {
+            msgs.push(json!({
+                "role": "assistant",
+                "content": format!("step {i} reasoning {}", "x".repeat(400)),
+                "tool_calls": [{
+                    "id": format!("call_{i}a"),
+                    "type": "function",
+                    "function": { "name": "browser_click", "arguments": "{}" }
+                }, {
+                    "id": format!("call_{i}b"),
+                    "type": "function",
+                    "function": { "name": "browser_snapshot", "arguments": "{}" }
+                }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{i}a"),
+                "content": big_payload.clone()
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_{i}b"),
+                "content": big_payload.clone()
+            }));
+        }
+
+        let compacted = compact_messages_for_budget(&msgs, AGGRESSIVE_HISTORY_CHAR_BUDGET, 1);
+        assert!(compacted.len() >= 3);
+        assert_eq!(compacted[0]["role"], "system");
+        assert_eq!(compacted[1]["role"], "user");
+
+        // Ensure no orphaned tool message exists after dropping oldest turn groups.
+        for idx in 1..compacted.len() {
+            if compacted[idx].get("role").and_then(Value::as_str) == Some("tool") {
+                let prev_role = compacted[idx - 1].get("role").and_then(Value::as_str);
+                assert!(
+                    matches!(prev_role, Some("assistant") | Some("tool")),
+                    "orphaned tool message at index {idx} preceded by {prev_role:?}"
+                );
+            }
+        }
+        assert!(estimate_messages_chars(&compacted) <= AGGRESSIVE_HISTORY_CHAR_BUDGET);
+    }
+
+    #[test]
+    fn detects_ollama_context_length_errors() {
+        assert!(is_context_length_error(
+            "Ollama HTTP 400 Bad Request: {\"error\":\"the prompt is longer than the context length\"}"
+        ));
+        assert!(is_context_length_error(
+            "HTTP 400: maximum context length exceeded"
+        ));
+        assert!(!is_context_length_error(
+            "Ollama local server unreachable: connection refused"
+        ));
     }
 }
