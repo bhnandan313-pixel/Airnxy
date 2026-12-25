@@ -38,6 +38,17 @@ export interface ProviderConfig {
   last_error?: string | null;
 }
 
+export interface ProviderUpdateInput {
+  id: ProviderKind;
+  enabled?: boolean | null;
+  priority?: number | null;
+  selected_model?: string | null;
+  vision_model?: string | null;
+  base_url?: string | null;
+  username?: string | null;
+  api_key?: string | null;
+}
+
 export interface ProviderModel {
   id: string;
   name: string;
@@ -70,6 +81,12 @@ export interface ApprovalRequest {
   norm_y?: number | null;
 }
 
+export interface OverlayTheme {
+  accent_color: string;
+  text_color: string;
+  bg_color: string;
+}
+
 export interface ArrowNoteShape {
   kind: 'arrow_note';
   id: string;
@@ -87,7 +104,7 @@ export interface CircleHighlightShape {
   norm_x: number;
   norm_y: number;
   radius_px: number;
-  label?: string;
+  label?: string | null;
   color: string;
   ttl_ms: number;
 }
@@ -126,15 +143,46 @@ export type OverlayEvent =
 export interface GhostCursorPos {
   x: number;
   y: number;
+  norm_x?: number | null;
+  norm_y?: number | null;
   visible?: boolean;
+}
+
+export interface VisionCalloutPayload {
+  label: string;
+  norm_x: number;
+  norm_y: number;
+  screen_x: number;
+  screen_y: number;
+  active_app: string;
 }
 
 export type AgentEvent =
   | { type: 'status'; stage: string; message: string }
   | { type: 'assistant_message'; text: string }
-  | { type: 'approval_required'; request_id: string; action_summary: string; reason: string; risk_level: string; norm_x?: number | null; norm_y?: number | null }
-  | { type: 'ghost_cursor'; x: number; y: number }
-  | { type: 'route_changed'; mode: PerceptionMode; target_app: string; latency_ms: number; active_ref_count: number }
+  | {
+      type: 'approval_required';
+      request_id: string;
+      action_summary: string;
+      reason: string;
+      risk_level: string;
+      norm_x?: number | null;
+      norm_y?: number | null;
+    }
+  | {
+      type: 'ghost_cursor';
+      x: number;
+      y: number;
+      norm_x?: number | null;
+      norm_y?: number | null;
+    }
+  | {
+      type: 'route_changed';
+      mode: PerceptionMode;
+      target_app: string;
+      latency_ms: number;
+      active_ref_count: number;
+    }
   | { type: 'aborted'; reason: string }
   | { type: 'error'; message: string }
   | { type: 'done' };

@@ -34,8 +34,30 @@ pub enum ApprovalDecision {
 #[derive(Debug, Clone)]
 pub enum SafeguardDecision {
     Allow,
+    Block(String),
     RequireApproval(ApprovalRequest),
 }
+
+/// Sensitive banking, financial, and password-vault domains blocked deterministically
+/// in compiled Rust regardless of prompt instructions.
+pub const DEFAULT_BLOCKED_DOMAINS: &[&str] = &[
+    "1password.com",
+    "bitwarden.com",
+    "lastpass.com",
+    "dashlane.com",
+    "keepersecurity.com",
+    "chase.com",
+    "bankofamerica.com",
+    "wellsfargo.com",
+    "citibank.com",
+    "capitalone.com",
+    "paypal.com",
+    "venmo.com",
+    "wise.com",
+    "coinbase.com",
+    "binance.com",
+    "kraken.com",
+];
 
 const HIGH_RISK_WORDS: &[&str] = &[
     "delete",
@@ -60,26 +82,191 @@ const HIGH_RISK_WORDS: &[&str] = &[
 ];
 
 const SENSITIVE_FIELD_WORDS: &[&str] = &[
-    "password",
-    "passcode",
-    "pin",
-    "ssn",
-    "credit",
-    "card",
-    "cvv",
-    "secret",
-    "token",
-    "otp",
+    "password", "passcode", "pin", "ssn", "credit", "card", "cvv", "secret", "token", "otp",
 ];
+
+pub fn is_mutative_action(action: &ToolAction) -> bool {
+    !matches!(
+        action,
+        ToolAction::InspectUiTree
+            | ToolAction::LocateOnScreen { .. }
+            | ToolAction::ShowArrowNote { .. }
+            | ToolAction::ShowCircleHighlight { .. }
+            | ToolAction::ShowToast { .. }
+            | ToolAction::ClearOverlays
+            | ToolAction::BrowserSnapshot { .. }
+    )
+}
+
+pub fn rejects_cli_flag_smuggling(value: &str) -> Result<(), String> {
+    let trimmed = value.trim();
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "Blocked argument '{trimmed}': leading '-' CLI flags are forbidden"
+        ));
+    }
+    if trimmed.contains('\0') || trimmed.contains('\r') || trimmed.contains('\n') {
+        return Err("Blocked argument containing control characters".to_string());
+    }
+    Ok(())
+}
+
+/// Deterministically validates browser navigation URLs:
+/// - rejects `--` CLI flag smuggling and embedded credentials (`user:pass@host`)
+/// - allows strictly `http://` and `https://` schemes (blocking `file://`, `javascript:`, `chrome://`, etc.)
+/// - enforces `DEFAULT_BLOCKED_DOMAINS` and optional host allowlists
+pub fn validate_url_policy(raw_url: &str, allowed_domains: &[String]) -> Result<String, String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return Err("URL cannot be empty".to_string());
+    }
+    rejects_cli_flag_smuggling(trimmed)?;
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://").or_else(|| {
+        if lower.starts_with("https://") {
+            Some(&trimmed[8..])
+        } else {
+            None
+        }
+    }) {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://").or_else(|| {
+        if lower.starts_with("http://") {
+            Some(&trimmed[7..])
+        } else {
+            None
+        }
+    }) {
+        r
+    } else {
+        let scheme_hint = trimmed.split(':').next().unwrap_or("unknown");
+        return Err(format!(
+            "Blocked URL scheme '{scheme_hint}': only http:// and https:// URLs are permitted"
+        ));
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("URL is missing a hostname".to_string());
+    }
+    if authority.contains('@') {
+        return Err("Blocked URL containing embedded userinfo credentials".to_string());
+    }
+
+    let host = extract_host_from_authority(authority)?;
+    if host.is_empty() {
+        return Err("URL is missing a valid hostname".to_string());
+    }
+
+    for &blocked in DEFAULT_BLOCKED_DOMAINS {
+        if domain_matches(&host, blocked) {
+            return Err(format!(
+                "Blocked navigation to sensitive domain '{host}' (matches protected policy '{blocked}')"
+            ));
+        }
+    }
+
+    let clean_allowlist: Vec<String> = allowed_domains
+        .iter()
+        .map(|d| d.trim().trim_start_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+
+    if !clean_allowlist.is_empty()
+        && !clean_allowlist
+            .iter()
+            .any(|allowed| domain_matches(&host, allowed))
+    {
+        return Err(format!(
+            "Blocked navigation to '{host}': host is not in AIRNXY_ALLOWED_DOMAINS"
+        ));
+    }
+
+    Ok(trimmed.to_string())
+}
+
+fn extract_host_from_authority(authority: &str) -> Result<String, String> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let close = bracketed
+            .find(']')
+            .ok_or_else(|| "Malformed IPv6 host in URL".to_string())?;
+        return Ok(authority[..=close + 1].to_ascii_lowercase());
+    }
+    let host_part = authority.split(':').next().unwrap_or("");
+    if host_part
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\\' | '<' | '>' | '"' | '\''))
+    {
+        return Err("Malformed characters in URL hostname".to_string());
+    }
+    Ok(host_part.trim_end_matches('.').to_ascii_lowercase())
+}
+
+fn domain_matches(host: &str, rule: &str) -> bool {
+    let clean_rule = rule.trim().trim_start_matches('.').to_ascii_lowercase();
+    if clean_rule.is_empty() {
+        return false;
+    }
+    host == clean_rule || host.ends_with(&format!(".{clean_rule}"))
+}
 
 pub fn evaluate_action(
     action: &ToolAction,
+    is_act_mode: bool,
+    allowed_domains: &[String],
+    active_window_title: Option<&str>,
     target_coords: Option<(f32, f32)>,
 ) -> SafeguardDecision {
+    if !is_act_mode && is_mutative_action(action) {
+        return SafeguardDecision::Block(
+            "Blocked: Guide Mode is strictly non-destructive and cannot click, type, or mutate the browser."
+                .to_string(),
+        );
+    }
+
     match action {
-        ToolAction::Click { norm_x, norm_y, label }
-        | ToolAction::DoubleClick { norm_x, norm_y, label }
-        | ToolAction::RightClick { norm_x, norm_y, label } => {
+        ToolAction::BrowserOpen { url } => {
+            if let Err(reason) = validate_url_policy(url, allowed_domains) {
+                return SafeguardDecision::Block(reason);
+            }
+            SafeguardDecision::Allow
+        }
+        ToolAction::BrowserTabs {
+            action: tab_action,
+            target,
+        } => {
+            if let Err(reason) = rejects_cli_flag_smuggling(tab_action) {
+                return SafeguardDecision::Block(reason);
+            }
+            if let Some(t) = target {
+                if let Err(reason) = rejects_cli_flag_smuggling(t) {
+                    return SafeguardDecision::Block(reason);
+                }
+                if tab_action.eq_ignore_ascii_case("new") && !t.trim().is_empty() {
+                    if let Err(reason) = validate_url_policy(t, allowed_domains) {
+                        return SafeguardDecision::Block(reason);
+                    }
+                }
+            }
+            SafeguardDecision::Allow
+        }
+        ToolAction::Click {
+            norm_x,
+            norm_y,
+            label,
+        }
+        | ToolAction::DoubleClick {
+            norm_x,
+            norm_y,
+            label,
+        }
+        | ToolAction::RightClick {
+            norm_x,
+            norm_y,
+            label,
+        } => {
             if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
                 return require(
                     format!("Click '{label}'"),
@@ -93,7 +280,10 @@ pub fn evaluate_action(
         ToolAction::ClickUiElement { label, runtime_id } => {
             if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
                 return require(
-                    format!("Invoke UI element '{}'", if label.is_empty() { runtime_id } else { label }),
+                    format!(
+                        "Invoke UI element '{}'",
+                        if label.is_empty() { runtime_id } else { label }
+                    ),
                     format!("UI target contains sensitive action word '{word}'"),
                     RiskLevel::High,
                     target_coords,
@@ -141,12 +331,28 @@ pub fn evaluate_action(
                     target_coords,
                 );
             }
+            if normalized.contains("enter")
+                && active_window_title.is_some_and(is_terminal_window_title)
+            {
+                return require(
+                    "Execute command in terminal (Enter)".to_string(),
+                    "Active window is a shell/terminal session".to_string(),
+                    RiskLevel::High,
+                    target_coords,
+                );
+            }
             SafeguardDecision::Allow
         }
         ToolAction::BrowserClick { ref_id, label } => {
+            if let Err(reason) = rejects_cli_flag_smuggling(ref_id) {
+                return SafeguardDecision::Block(reason);
+            }
             if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
                 return require(
-                    format!("Click browser element '{}' ({ref_id})", if label.is_empty() { ref_id } else { label }),
+                    format!(
+                        "Click browser element '{}' ({ref_id})",
+                        if label.is_empty() { ref_id } else { label }
+                    ),
                     format!("Browser button contains sensitive action word '{word}'"),
                     RiskLevel::High,
                     target_coords,
@@ -154,10 +360,20 @@ pub fn evaluate_action(
             }
             SafeguardDecision::Allow
         }
-        ToolAction::BrowserFill { ref_id, label, value } => {
+        ToolAction::BrowserFill {
+            ref_id,
+            label,
+            value,
+        } => {
+            if let Err(reason) = rejects_cli_flag_smuggling(ref_id) {
+                return SafeguardDecision::Block(reason);
+            }
             if let Some(word) = match_word_boundary(label, SENSITIVE_FIELD_WORDS) {
                 return require(
-                    format!("Fill browser field '{}' ({ref_id})", if label.is_empty() { ref_id } else { label }),
+                    format!(
+                        "Fill browser field '{}' ({ref_id})",
+                        if label.is_empty() { ref_id } else { label }
+                    ),
                     format!("Browser input appears sensitive ('{word}')"),
                     RiskLevel::Medium,
                     target_coords,
@@ -173,8 +389,24 @@ pub fn evaluate_action(
             }
             SafeguardDecision::Allow
         }
+        ToolAction::BrowserPress { key } => {
+            if let Err(reason) = rejects_cli_flag_smuggling(key) {
+                return SafeguardDecision::Block(reason);
+            }
+            SafeguardDecision::Allow
+        }
         _ => SafeguardDecision::Allow,
     }
+}
+
+fn is_terminal_window_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.contains("powershell")
+        || lower.contains("command prompt")
+        || lower.contains("cmd.exe")
+        || lower.contains("windows terminal")
+        || lower.contains("git bash")
+        || lower.contains("wsl")
 }
 
 fn require(
@@ -285,16 +517,52 @@ impl ApprovalBroker {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_action, normalize_hotkey_set, SafeguardDecision};
+    use super::{evaluate_action, normalize_hotkey_set, validate_url_policy, SafeguardDecision};
     use crate::tools::ToolAction;
 
     #[test]
-    fn normalizes_reordered_and_aliased_hotkeys() {
+    fn hard_blocks_mutations_in_guide_mode() {
+        let click = ToolAction::Click {
+            norm_x: 500.0,
+            norm_y: 500.0,
+            label: "Open".into(),
+        };
+        assert!(matches!(
+            evaluate_action(&click, false, &[], None, None),
+            SafeguardDecision::Block(_)
+        ));
+    }
+
+    #[test]
+    fn enforces_url_schemes_blocked_domains_allowlists_and_flag_smuggling() {
+        assert!(validate_url_policy("https://example.com/docs", &[]).is_ok());
+        assert!(validate_url_policy("file:///C:/Windows/System32/cmd.exe", &[]).is_err());
+        assert!(validate_url_policy("javascript:alert(1)", &[]).is_err());
+        assert!(validate_url_policy("chrome://settings", &[]).is_err());
+        assert!(validate_url_policy("--eval=process.exit()", &[]).is_err());
+        assert!(validate_url_policy("https://my.1password.com/vault", &[]).is_err());
+        assert!(validate_url_policy("https://www.paypal.com/signin", &[]).is_err());
+
+        let allow = vec!["github.com".to_string()];
+        assert!(validate_url_policy("https://docs.github.com/en", &allow).is_ok());
+        assert!(validate_url_policy("https://evilgithub.com", &allow).is_err());
+    }
+
+    #[test]
+    fn normalizes_reordered_hotkeys_and_gates_terminal_enter() {
         let action = ToolAction::PressHotkey {
             keys: vec!["Delete".into(), "Shift".into()],
         };
         assert!(matches!(
-            evaluate_action(&action, None),
+            evaluate_action(&action, true, &[], None, None),
+            SafeguardDecision::RequireApproval(_)
+        ));
+
+        let term_enter = ToolAction::PressHotkey {
+            keys: vec!["Enter".into()],
+        };
+        assert!(matches!(
+            evaluate_action(&term_enter, true, &[], Some("Windows PowerShell"), None),
             SafeguardDecision::RequireApproval(_)
         ));
 
@@ -309,7 +577,7 @@ mod tests {
             label: "Wireless Settings".into(),
         };
         assert!(matches!(
-            evaluate_action(&benign, Some((420.0, 210.0))),
+            evaluate_action(&benign, true, &[], None, Some((420.0, 210.0))),
             SafeguardDecision::Allow
         ));
 
@@ -317,12 +585,12 @@ mod tests {
             ref_id: "e9".into(),
             label: "Submit Payment".into(),
         };
-        match evaluate_action(&risky, Some((610.0, 740.0))) {
+        match evaluate_action(&risky, true, &[], None, Some((610.0, 740.0))) {
             SafeguardDecision::RequireApproval(req) => {
                 assert_eq!(req.norm_x, Some(610.0));
                 assert_eq!(req.norm_y, Some(740.0));
             }
-            SafeguardDecision::Allow => panic!("Expected approval requirement"),
+            other => panic!("Expected approval requirement, got {other:?}"),
         }
     }
 }

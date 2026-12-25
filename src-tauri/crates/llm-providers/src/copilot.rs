@@ -450,8 +450,12 @@ impl CopilotClient {
             payload["tool_choice"] = Value::String("auto".to_string());
         }
 
-        let is_vision = sanitize_vision_payload(&mut payload)
-            .map_err(|reason| ProviderCallError::RetryNext { cooldown_secs: 10, reason })?;
+        let is_vision = sanitize_vision_payload(&mut payload).map_err(|reason| {
+            ProviderCallError::RetryNext {
+                cooldown_secs: 10,
+                reason,
+            }
+        })?;
 
         for attempt in 0..2 {
             let session = self
@@ -468,14 +472,14 @@ impl CopilotClient {
                 req = req.header("Copilot-Vision-Request", "true");
             }
 
-            let resp = req
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| ProviderCallError::RetryNext {
-                    cooldown_secs: 25,
-                    reason: format!("Copilot network error: {e}"),
-                })?;
+            let resp =
+                req.json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| ProviderCallError::RetryNext {
+                        cooldown_secs: 25,
+                        reason: format!("Copilot network error: {e}"),
+                    })?;
 
             let status = resp.status();
             if status.as_u16() == 401 && attempt == 0 {
@@ -498,22 +502,27 @@ impl CopilotClient {
                 };
             }
 
-            let parsed =
-                resp.json::<ChatCompletionResponse>()
-                    .await
-                    .map_err(|e| ProviderCallError::RetryNext {
-                        cooldown_secs: 15,
-                        reason: format!("Invalid Copilot completion JSON: {e}"),
-                    })?;
-
-            let choice = parsed.choices.into_iter().next().ok_or_else(|| {
+            let parsed = resp.json::<ChatCompletionResponse>().await.map_err(|e| {
                 ProviderCallError::RetryNext {
                     cooldown_secs: 15,
-                    reason: "Copilot returned zero choices".to_string(),
+                    reason: format!("Invalid Copilot completion JSON: {e}"),
                 }
             })?;
 
-            return Ok((choice.message, parsed.model.unwrap_or_else(|| model.to_string())));
+            let choice =
+                parsed
+                    .choices
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| ProviderCallError::RetryNext {
+                        cooldown_secs: 15,
+                        reason: "Copilot returned zero choices".to_string(),
+                    })?;
+
+            return Ok((
+                choice.message,
+                parsed.model.unwrap_or_else(|| model.to_string()),
+            ));
         }
 
         Err(ProviderCallError::AuthError(
@@ -566,10 +575,7 @@ fn normalize_image_data_url(image_url: &str) -> Result<String, String> {
         let (meta, body) = data_uri
             .split_once(',')
             .ok_or_else(|| "Malformed image data URI".to_string())?;
-        if !meta
-            .split(';')
-            .any(|p| p.eq_ignore_ascii_case("base64"))
-        {
+        if !meta.split(';').any(|p| p.eq_ignore_ascii_case("base64")) {
             return Err("Image data URI must be base64-encoded".to_string());
         }
         body
@@ -584,8 +590,12 @@ fn normalize_image_data_url(image_url: &str) -> Result<String, String> {
         "image/png"
     } else if bytes.starts_with(b"\xff\xd8\xff") {
         "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
     } else {
-        return Err("Unsupported image format; expected PNG or JPEG".to_string());
+        return Err("Unsupported image format; expected PNG, JPEG, GIF, or WebP".to_string());
     };
     Ok(format!("data:{mime};base64,{clean}"))
 }

@@ -50,9 +50,10 @@ pub fn load_config_file() -> PersistedProvidersFile {
     // Ensure any newly introduced ProviderKind exists in saved configs.
     for (idx, &kind) in ProviderKind::ALL.iter().enumerate() {
         if !parsed.providers.iter().any(|p| p.id == kind) {
-            parsed
-                .providers
-                .push(ProviderConfig::default_for(kind, parsed.providers.len().max(idx)));
+            parsed.providers.push(ProviderConfig::default_for(
+                kind,
+                parsed.providers.len().max(idx),
+            ));
         }
     }
     parsed.providers.sort_by_key(|p| p.priority);

@@ -239,7 +239,10 @@ fn build_opencode_parts(messages: &[Value], tools: &[Value]) -> (Vec<Value>, boo
             }
         }
         if let Some(tcs) = msg.get("tool_calls").and_then(Value::as_array) {
-            transcript.push_str(&format!("Tool calls requested: {}\n", Value::Array(tcs.clone())));
+            transcript.push_str(&format!(
+                "Tool calls requested: {}\n",
+                Value::Array(tcs.clone())
+            ));
         }
     }
 
@@ -269,10 +272,7 @@ pub fn parse_bridged_tool_response(raw: &str) -> ChatMessage {
             let mut out = Vec::new();
             for call in calls {
                 if let Some(name) = call.get("name").and_then(Value::as_str) {
-                    let args = call
-                        .get("arguments")
-                        .cloned()
-                        .unwrap_or_else(|| json!({}));
+                    let args = call.get("arguments").cloned().unwrap_or_else(|| json!({}));
                     let arg_str = match args {
                         Value::String(s) => s,
                         other => other.to_string(),
@@ -311,6 +311,19 @@ pub fn parse_bridged_tool_response(raw: &str) -> ChatMessage {
 }
 
 fn extract_json_object(raw: &str) -> Option<&str> {
+    if let Some(fence_start) = raw.find("```") {
+        let after_ticks = &raw[fence_start + 3..];
+        let body_offset = after_ticks.find('\n').map(|idx| idx + 1).unwrap_or(0);
+        let after_header = &after_ticks[body_offset..];
+        if let Some(fence_end) = after_header.find("```") {
+            let fenced = &after_header[..fence_end];
+            if let (Some(s), Some(e)) = (fenced.find('{'), fenced.rfind('}')) {
+                if e >= s {
+                    return Some(&fenced[s..=e]);
+                }
+            }
+        }
+    }
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     (end >= start).then_some(&raw[start..=end])

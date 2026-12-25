@@ -4,7 +4,6 @@ version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-base64 = "0.22"
 enigo = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 rdev = "0.5"

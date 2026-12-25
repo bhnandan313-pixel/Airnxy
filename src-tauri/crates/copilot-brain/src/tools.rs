@@ -416,7 +416,8 @@ mod tests {
 
     #[test]
     fn parses_browser_and_os_tool_calls() {
-        let click = parse_tool_call("browser_click", r#"{"ref_id":"e12","label":"Sign in"}"#).unwrap();
+        let click =
+            parse_tool_call("browser_click", r#"{"ref_id":"e12","label":"Sign in"}"#).unwrap();
         assert!(matches!(click, ToolAction::BrowserClick { ref_id, .. } if ref_id == "e12"));
 
         let guide_tools = tool_definitions(false);

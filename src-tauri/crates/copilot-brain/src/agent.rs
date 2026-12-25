@@ -1,13 +1,14 @@
 use crate::browser_mcp::{extract_pending_confirmation, BrowserMcpClient};
 use crate::safeguards::{
-    evaluate_action, ApprovalBroker, ApprovalDecision, ApprovalRequest, RiskLevel,
-    SafeguardDecision,
+    evaluate_action, is_mutative_action, ApprovalBroker, ApprovalDecision, ApprovalRequest,
+    RiskLevel, SafeguardDecision,
 };
 use crate::tools::{parse_tool_call, tool_definitions, ToolAction};
 use llm_providers::{ChatRequest, ProviderRegistry};
 use os_engine::{
-    inspect_active_window, invoke_by_runtime_id, set_value_by_runtime_id, Actuator, KillSwitch,
-    MonitorGeometry, ScreenCapturer, UiSnapshot,
+    active_browser_document_bounds, inspect_active_window, invoke_by_runtime_id,
+    project_css_box_to_norm, screen_to_norm, set_value_by_runtime_id, Actuator, KillSwitch,
+    MonitorGeometry, MouseSpeed, ScreenCapturer, UiSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,7 +18,7 @@ use tokio::time::sleep;
 use uuid::Uuid;
 use vision_router::{norm_to_screen_px, VisionRouter};
 
-const MAX_AGENT_STEPS: usize = 16;
+const MAX_AGENT_STEPS: usize = 14;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +113,8 @@ pub enum AgentEvent {
     GhostCursor {
         x: i32,
         y: i32,
+        norm_x: Option<f32>,
+        norm_y: Option<f32>,
     },
     RouteChanged {
         mode: PerceptionMode,
@@ -137,6 +140,54 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             mode: AgentMode::Guide,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RunRouteTracker {
+    used_browser: bool,
+    used_native: bool,
+    last_tool_error: Option<String>,
+    evidence_guard_retried: bool,
+}
+
+impl RunRouteTracker {
+    fn record_action(&mut self, action: &ToolAction) -> Option<PerceptionMode> {
+        match action {
+            ToolAction::BrowserOpen { .. }
+            | ToolAction::BrowserSnapshot { .. }
+            | ToolAction::BrowserClick { .. }
+            | ToolAction::BrowserFill { .. }
+            | ToolAction::BrowserPress { .. }
+            | ToolAction::BrowserScroll { .. }
+            | ToolAction::BrowserTabs { .. }
+            | ToolAction::BrowserBack
+            | ToolAction::BrowserWait { .. } => {
+                self.used_browser = true;
+            }
+            ToolAction::InspectUiTree
+            | ToolAction::ClickUiElement { .. }
+            | ToolAction::SetUiText { .. }
+            | ToolAction::Click { .. }
+            | ToolAction::DoubleClick { .. }
+            | ToolAction::RightClick { .. }
+            | ToolAction::TypeText { .. }
+            | ToolAction::PressHotkey { .. }
+            | ToolAction::Scroll { .. } => {
+                self.used_native = true;
+            }
+            _ => {}
+        }
+
+        if self.used_browser && self.used_native {
+            Some(PerceptionMode::Hybrid)
+        } else if self.used_browser {
+            Some(PerceptionMode::Browser)
+        } else if self.used_native {
+            Some(PerceptionMode::Copilot)
+        } else {
+            None
         }
     }
 }
@@ -173,12 +224,20 @@ impl AgentEngine {
         &self,
         prompt: String,
         mode: AgentMode,
+        mouse_speed: MouseSpeed,
         emit_event: FE,
         emit_overlay: FO,
     ) where
         FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
         FO: Fn(OverlayEvent) + Send + Sync + Clone + 'static,
     {
+        if let Err(err) = self.killswitch.ensure_healthy() {
+            emit_event(AgentEvent::Error { message: err });
+            emit_event(AgentEvent::Done);
+            return;
+        }
+
+        self.actuator.set_speed(mouse_speed);
         self.killswitch.reset();
         self.killswitch.set_agent_running(true);
 
@@ -227,19 +286,20 @@ impl AgentEngine {
         .unwrap_or_default();
 
         let started_perceive = Instant::now();
-        let mut latest_ui: Option<UiSnapshot> = tokio::task::spawn_blocking(move || {
-            inspect_active_window(geom).ok()
-        })
-        .await
-        .ok()
-        .flatten();
+        let mut latest_ui: Option<UiSnapshot> =
+            tokio::task::spawn_blocking(move || inspect_active_window(geom).ok())
+                .await
+                .ok()
+                .flatten();
 
+        let mut tracker = RunRouteTracker::default();
         let mut browser_context = String::new();
         let wants_browser = prompt_mentions_browser(&prompt)
             || latest_ui.as_ref().is_some_and(|u| u.is_browser_window);
 
         if wants_browser && self.browser.is_cdp_live() {
             if let Ok(snap) = self.browser.snapshot(true, &self.killswitch).await {
+                tracker.used_browser = true;
                 let ref_count = self.browser.active_ref_count();
                 emit_event(AgentEvent::RouteChanged {
                     mode: PerceptionMode::Browser,
@@ -255,15 +315,23 @@ impl AgentEngine {
                     truncate_chars(&snap, 5000)
                 );
             }
-        } else {
+        }
+
+        if browser_context.is_empty() {
+            let elem_count = latest_ui.as_ref().map(|u| u.elements.len()).unwrap_or(0);
+            let initial_mode = if elem_count >= 3 {
+                PerceptionMode::Copilot
+            } else {
+                PerceptionMode::VisionFallback
+            };
             emit_event(AgentEvent::RouteChanged {
-                mode: PerceptionMode::Hybrid,
+                mode: initial_mode,
                 target_app: latest_ui
                     .as_ref()
                     .map(|u| u.window_title.clone())
                     .unwrap_or_else(|| "Desktop".to_string()),
                 latency_ms: started_perceive.elapsed().as_millis() as u64,
-                active_ref_count: latest_ui.as_ref().map(|u| u.elements.len()).unwrap_or(0),
+                active_ref_count: elem_count,
             });
         }
 
@@ -283,7 +351,9 @@ impl AgentEngine {
                     .collect();
                 format!("Active window: {}\n{}", u.window_title, items.join("\n"))
             })
-            .unwrap_or_else(|| "Active window UIA unavailable; use locate_on_screen or browser tools.".to_string());
+            .unwrap_or_else(|| {
+                "Active window UIA unavailable; use locate_on_screen or browser tools.".to_string()
+            });
 
         let system_prompt = build_system_prompt(mode);
         let tools = tool_definitions(mode == AgentMode::Act);
@@ -334,12 +404,29 @@ impl AgentEngine {
             let msg = response.message;
             if msg.tool_calls.is_empty() {
                 if let Some(text) = msg.content.filter(|s| !s.trim().is_empty()) {
+                    // Evidence Verification Guard: prevent claiming success immediately after a failed tool call.
+                    if let Some(ref last_err) = tracker.last_tool_error {
+                        if !tracker.evidence_guard_retried && looks_like_false_success_claim(&text)
+                        {
+                            tracker.evidence_guard_retried = true;
+                            messages.push(json!({
+                                "role": "assistant",
+                                "content": text
+                            }));
+                            messages.push(json!({
+                                "role": "user",
+                                "content": format!(
+                                    "[VERIFICATION GUARD] Your previous tool call failed with `{last_err}`, so the action is NOT verified complete. Either recover using an appropriate tool or clearly report the failure to the user."
+                                )
+                            }));
+                            continue;
+                        }
+                    }
                     emit_event(AgentEvent::AssistantMessage { text });
                 }
                 return Ok(());
             }
 
-            // Record assistant turn with tool calls
             messages.push(json!({
                 "role": "assistant",
                 "content": msg.content,
@@ -358,6 +445,7 @@ impl AgentEngine {
                             mode,
                             geom,
                             &mut latest_ui,
+                            &mut tracker,
                             &emit_event,
                             &emit_overlay,
                         )
@@ -365,6 +453,18 @@ impl AgentEngine {
                     }
                     Err(parse_err) => json!({ "ok": false, "error": parse_err }),
                 };
+
+                if tool_output.get("ok").and_then(Value::as_bool) == Some(false) {
+                    let err_summary = tool_output
+                        .get("error")
+                        .or_else(|| tool_output.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool returned ok=false")
+                        .to_string();
+                    tracker.last_tool_error = Some(err_summary);
+                } else {
+                    tracker.last_tool_error = None;
+                }
 
                 messages.push(json!({
                     "role": "tool",
@@ -381,12 +481,14 @@ impl AgentEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn execute_tool<FE, FO>(
         &self,
         action: ToolAction,
         mode: AgentMode,
         geom: MonitorGeometry,
         latest_ui: &mut Option<UiSnapshot>,
+        tracker: &mut RunRouteTracker,
         emit_event: &FE,
         emit_overlay: &FO,
     ) -> Value
@@ -394,34 +496,55 @@ impl AgentEngine {
         FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
         FO: Fn(OverlayEvent) + Send + Sync + Clone + 'static,
     {
-        // Guard Act-only tools when running in Guide mode
-        if mode == AgentMode::Guide && is_act_only(&action) {
+        if mode == AgentMode::Guide && is_mutative_action(&action) {
             return json!({
                 "ok": false,
                 "error": "Blocked: Guide mode cannot click, type, or mutate the browser. Use overlay callouts instead."
             });
         }
 
-        // Compute best-effort coordinates for approval overlay circle
         let target_coords = self.resolve_action_coords(&action, geom, latest_ui).await;
+        let active_title = latest_ui.as_ref().map(|u| u.window_title.as_str());
 
-        // Evaluate safeguards consistently for EVERY tool
-        if let SafeguardDecision::RequireApproval(req) = evaluate_action(&action, target_coords) {
-            let decision = self
-                .request_user_approval(req, emit_event, emit_overlay)
-                .await;
-            if decision != ApprovalDecision::Approved {
-                return json!({ "ok": false, "denied": true, "message": "User denied this action." });
+        match evaluate_action(
+            &action,
+            mode == AgentMode::Act,
+            self.browser.allowed_domains(),
+            active_title,
+            target_coords,
+        ) {
+            SafeguardDecision::Allow => {}
+            SafeguardDecision::Block(reason) => {
+                return json!({ "ok": false, "blocked": true, "error": reason });
+            }
+            SafeguardDecision::RequireApproval(req) => {
+                let decision = self
+                    .request_user_approval(req, emit_event, emit_overlay)
+                    .await;
+                if decision != ApprovalDecision::Approved {
+                    return json!({ "ok": false, "denied": true, "message": "User denied this action." });
+                }
             }
         }
 
-        match action {
+        let next_route_mode = tracker.record_action(&action);
+
+        let output = match action {
             ToolAction::InspectUiTree => {
+                let started = Instant::now();
                 let res = tokio::task::spawn_blocking(move || inspect_active_window(geom)).await;
                 match res {
                     Ok(Ok(snap)) => {
+                        let count = snap.elements.len();
+                        let title = snap.window_title.clone();
                         *latest_ui = Some(snap.clone());
-                        json!({ "ok": true, "window_title": snap.window_title, "elements": snap.elements })
+                        emit_event(AgentEvent::RouteChanged {
+                            mode: next_route_mode.unwrap_or(PerceptionMode::Copilot),
+                            target_app: title.clone(),
+                            latency_ms: started.elapsed().as_millis() as u64,
+                            active_ref_count: count,
+                        });
+                        json!({ "ok": true, "window_title": title, "elements": snap.elements })
                     }
                     Ok(Err(e)) => json!({ "ok": false, "error": e }),
                     Err(e) => json!({ "ok": false, "error": format!("UIA task panic: {e}") }),
@@ -436,36 +559,62 @@ impl AgentEngine {
                     message: format!("Locating '{query}' on screen..."),
                 });
                 let started = Instant::now();
-                let capture = tokio::task::spawn_blocking(|| {
-                    ScreenCapturer::default().capture_primary()
-                })
-                .await;
+                let capture =
+                    tokio::task::spawn_blocking(|| ScreenCapturer::default().capture_primary())
+                        .await;
 
                 let screen = match capture {
                     Ok(Ok(cap)) => cap,
                     Ok(Err(e)) => return json!({ "ok": false, "error": e }),
-                    Err(e) => return json!({ "ok": false, "error": format!("Capture panic: {e}") }),
+                    Err(e) => {
+                        return json!({ "ok": false, "error": format!("Capture panic: {e}") });
+                    }
                 };
 
-                // Non-fatal: return JSON error so the LLM can adapt instead of crashing the session.
-                match self
-                    .vision
-                    .locate_on_screen(
-                        screen.jpeg_bytes,
-                        screen.geometry.origin_x,
-                        screen.geometry.origin_y,
-                        screen.geometry.width,
-                        screen.geometry.height,
-                        &query,
-                        zoom_precision,
-                    )
-                    .await
-                {
+                let vision_fut = self.vision.locate_on_screen(
+                    screen.jpeg_bytes,
+                    screen.geometry.origin_x,
+                    screen.geometry.origin_y,
+                    screen.geometry.width,
+                    screen.geometry.height,
+                    &query,
+                    zoom_precision,
+                );
+                tokio::pin!(vision_fut);
+
+                let vision_outcome = loop {
+                    if self.killswitch.is_aborted() {
+                        break Err("Vision grounding aborted by kill switch".to_string());
+                    }
+                    tokio::select! {
+                        res = &mut vision_fut => break res,
+                        _ = sleep(Duration::from_millis(80)) => {
+                            if self.killswitch.is_aborted() {
+                                break Err("Vision grounding aborted by kill switch".to_string());
+                            }
+                        }
+                    }
+                };
+
+                match vision_outcome {
                     Ok(res) => {
+                        let target_app = if res.active_app == "Desktop" {
+                            latest_ui
+                                .as_ref()
+                                .map(|u| u.window_title.clone())
+                                .unwrap_or_else(|| res.active_app.clone())
+                        } else {
+                            res.active_app.clone()
+                        };
+                        let latency_ms = if res.latency_ms > 0 {
+                            res.latency_ms
+                        } else {
+                            started.elapsed().as_millis() as u64
+                        };
                         emit_event(AgentEvent::RouteChanged {
                             mode: PerceptionMode::VisionFallback,
-                            target_app: res.active_app.clone(),
-                            latency_ms: started.elapsed().as_millis() as u64,
+                            target_app,
+                            latency_ms,
                             active_ref_count: res.elements.len(),
                         });
                         json!({ "ok": true, "result": res })
@@ -537,12 +686,20 @@ impl AgentEngine {
                     geom.width,
                     geom.height,
                 );
-                self.run_mouse_action(emit_event, move |act, emit| {
-                    act.click(sx, sy, enigo::Button::Left, |x, y| {
-                        emit(AgentEvent::GhostCursor { x, y });
+                let res = self
+                    .run_mouse_action(geom, emit_event, move |act, emit, g| {
+                        act.click(sx, sy, enigo::Button::Left, |x, y| {
+                            let (nx, ny) = screen_to_norm(x, y, g);
+                            emit(AgentEvent::GhostCursor {
+                                x,
+                                y,
+                                norm_x: Some(nx),
+                                norm_y: Some(ny),
+                            });
+                        })
                     })
-                })
-                .await
+                    .await;
+                self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::DoubleClick { norm_x, norm_y, .. } => {
                 let (sx, sy) = norm_to_screen_px(
@@ -553,12 +710,20 @@ impl AgentEngine {
                     geom.width,
                     geom.height,
                 );
-                self.run_mouse_action(emit_event, move |act, emit| {
-                    act.double_click(sx, sy, |x, y| {
-                        emit(AgentEvent::GhostCursor { x, y });
+                let res = self
+                    .run_mouse_action(geom, emit_event, move |act, emit, g| {
+                        act.double_click(sx, sy, |x, y| {
+                            let (nx, ny) = screen_to_norm(x, y, g);
+                            emit(AgentEvent::GhostCursor {
+                                x,
+                                y,
+                                norm_x: Some(nx),
+                                norm_y: Some(ny),
+                            });
+                        })
                     })
-                })
-                .await
+                    .await;
+                self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::RightClick { norm_x, norm_y, .. } => {
                 let (sx, sy) = norm_to_screen_px(
@@ -569,28 +734,38 @@ impl AgentEngine {
                     geom.width,
                     geom.height,
                 );
-                self.run_mouse_action(emit_event, move |act, emit| {
-                    act.click(sx, sy, enigo::Button::Right, |x, y| {
-                        emit(AgentEvent::GhostCursor { x, y });
+                let res = self
+                    .run_mouse_action(geom, emit_event, move |act, emit, g| {
+                        act.click(sx, sy, enigo::Button::Right, |x, y| {
+                            let (nx, ny) = screen_to_norm(x, y, g);
+                            emit(AgentEvent::GhostCursor {
+                                x,
+                                y,
+                                norm_x: Some(nx),
+                                norm_y: Some(ny),
+                            });
+                        })
                     })
-                })
-                .await
+                    .await;
+                self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::TypeText { text } => {
                 let act = Arc::clone(&self.actuator);
-                match tokio::task::spawn_blocking(move || act.type_text(&text)).await {
+                let res = match tokio::task::spawn_blocking(move || act.type_text(&text)).await {
                     Ok(Ok(())) => json!({ "ok": true }),
                     Ok(Err(e)) => json!({ "ok": false, "error": e }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                }
+                };
+                self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::PressHotkey { keys } => {
                 let act = Arc::clone(&self.actuator);
-                match tokio::task::spawn_blocking(move || act.press_hotkey(&keys)).await {
+                let res = match tokio::task::spawn_blocking(move || act.press_hotkey(&keys)).await {
                     Ok(Ok(())) => json!({ "ok": true }),
                     Ok(Err(e)) => json!({ "ok": false, "error": e }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                }
+                };
+                self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::Scroll { clicks } => {
                 let act = Arc::clone(&self.actuator);
@@ -601,40 +776,59 @@ impl AgentEngine {
                 }
             }
             ToolAction::ClickUiElement { runtime_id, .. } => {
-                match tokio::task::spawn_blocking(move || invoke_by_runtime_id(&runtime_id)).await {
-                    Ok(Ok(msg)) => json!({ "ok": true, "message": msg }),
-                    Ok(Err(e)) => json!({ "ok": false, "error": e }),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                }
+                let res =
+                    match tokio::task::spawn_blocking(move || invoke_by_runtime_id(&runtime_id))
+                        .await
+                    {
+                        Ok(Ok(msg)) => json!({ "ok": true, "message": msg }),
+                        Ok(Err(e)) => json!({ "ok": false, "error": e }),
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    };
+                self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::SetUiText {
                 runtime_id, text, ..
             } => {
-                match tokio::task::spawn_blocking(move || set_value_by_runtime_id(&runtime_id, &text))
-                    .await
+                let res = match tokio::task::spawn_blocking(move || {
+                    set_value_by_runtime_id(&runtime_id, &text)
+                })
+                .await
                 {
                     Ok(Ok(msg)) => json!({ "ok": true, "message": msg }),
                     Ok(Err(e)) => json!({ "ok": false, "error": e }),
                     Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                }
+                };
+                self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::BrowserOpen { url } => {
                 emit_event(AgentEvent::Status {
                     stage: "browser".to_string(),
                     message: format!("Opening {url}..."),
                 });
+                let started = Instant::now();
                 match self.browser.open_url(&url, &self.killswitch).await {
                     Ok(snap) => {
-                        self.emit_browser_route(emit_event, &url);
+                        self.emit_browser_route(
+                            emit_event,
+                            next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            &url,
+                            started.elapsed().as_millis() as u64,
+                        );
                         json!({ "ok": true, "snapshot": truncate_chars(&snap, 5000) })
                     }
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
             }
             ToolAction::BrowserSnapshot { interactive } => {
+                let started = Instant::now();
                 match self.browser.snapshot(interactive, &self.killswitch).await {
                     Ok(snap) => {
-                        self.emit_browser_route(emit_event, "Browser");
+                        self.emit_browser_route(
+                            emit_event,
+                            next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            "Browser",
+                            started.elapsed().as_millis() as u64,
+                        );
                         json!({ "ok": true, "snapshot": truncate_chars(&snap, 5500) })
                     }
                     Err(e) => json!({ "ok": false, "error": e }),
@@ -648,7 +842,11 @@ impl AgentEngine {
                             norm_x: nx,
                             norm_y: ny,
                             ref_id: ref_id.clone(),
-                            label: if label.is_empty() { ref_id.clone() } else { label },
+                            label: if label.is_empty() {
+                                ref_id.clone()
+                            } else {
+                                label
+                            },
                             color: "#38BDF8".to_string(),
                             ttl_ms: 2800,
                         },
@@ -656,17 +854,33 @@ impl AgentEngine {
                 }
                 match self.browser.click_ref(&ref_id, &self.killswitch).await {
                     Ok(raw) => {
-                        self.finish_browser_action(raw, target_coords, emit_event, emit_overlay)
-                            .await
+                        self.finish_browser_action(
+                            raw,
+                            target_coords,
+                            next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            emit_event,
+                            emit_overlay,
+                        )
+                        .await
                     }
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
             }
             ToolAction::BrowserFill { ref_id, value, .. } => {
-                match self.browser.fill_ref(&ref_id, &value, &self.killswitch).await {
+                match self
+                    .browser
+                    .fill_ref(&ref_id, &value, &self.killswitch)
+                    .await
+                {
                     Ok(raw) => {
-                        self.finish_browser_action(raw, target_coords, emit_event, emit_overlay)
-                            .await
+                        self.finish_browser_action(
+                            raw,
+                            target_coords,
+                            next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            emit_event,
+                            emit_overlay,
+                        )
+                        .await
                     }
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
@@ -674,14 +888,24 @@ impl AgentEngine {
             ToolAction::BrowserPress { key } => {
                 match self.browser.press_key(&key, &self.killswitch).await {
                     Ok(raw) => {
-                        self.finish_browser_action(raw, None, emit_event, emit_overlay)
-                            .await
+                        self.finish_browser_action(
+                            raw,
+                            None,
+                            next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            emit_event,
+                            emit_overlay,
+                        )
+                        .await
                     }
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
             }
             ToolAction::BrowserScroll { direction, pixels } => {
-                match self.browser.scroll(&direction, pixels, &self.killswitch).await {
+                match self
+                    .browser
+                    .scroll(&direction, pixels, &self.killswitch)
+                    .await
+                {
                     Ok(msg) => json!({ "ok": true, "result": msg }),
                     Err(e) => json!({ "ok": false, "error": e }),
                 }
@@ -698,8 +922,14 @@ impl AgentEngine {
             }
             ToolAction::BrowserBack => match self.browser.back(&self.killswitch).await {
                 Ok(raw) => {
-                    self.finish_browser_action(raw, None, emit_event, emit_overlay)
-                        .await
+                    self.finish_browser_action(
+                        raw,
+                        None,
+                        next_route_mode.unwrap_or(PerceptionMode::Browser),
+                        emit_event,
+                        emit_overlay,
+                    )
+                    .await
                 }
                 Err(e) => json!({ "ok": false, "error": e }),
             },
@@ -707,15 +937,66 @@ impl AgentEngine {
                 sleep(Duration::from_millis(ms.min(5000))).await;
                 json!({ "ok": true })
             }
+        };
+
+        if let Some(mode_override) = next_route_mode {
+            if mode_override == PerceptionMode::Hybrid {
+                emit_event(AgentEvent::RouteChanged {
+                    mode: PerceptionMode::Hybrid,
+                    target_app: latest_ui
+                        .as_ref()
+                        .map(|u| u.window_title.clone())
+                        .unwrap_or_else(|| "Browser + Desktop".to_string()),
+                    latency_ms: 0,
+                    active_ref_count: self.browser.active_ref_count(),
+                });
+            }
         }
+
+        output
     }
 
-    /// Handles agent-browser `--confirm-actions` pauses AND captures a fresh post-action
-    /// snapshot without falsely failing clicks whose DOM text didn't immediately change.
+    async fn attach_native_observation(
+        &self,
+        mut base: Value,
+        geom: MonitorGeometry,
+        latest_ui: &mut Option<UiSnapshot>,
+    ) -> Value {
+        if base.get("ok").and_then(Value::as_bool) != Some(true) {
+            return base;
+        }
+        let prev_title = latest_ui.as_ref().map(|u| u.window_title.clone());
+        let prev_count = latest_ui.as_ref().map(|u| u.elements.len()).unwrap_or(0);
+
+        sleep(Duration::from_millis(120)).await;
+        if let Ok(Ok(snap)) = tokio::task::spawn_blocking(move || inspect_active_window(geom)).await
+        {
+            let window_changed = prev_title
+                .as_deref()
+                .is_some_and(|prev| prev != snap.window_title);
+            let new_count = snap.elements.len();
+            let delta = new_count as isize - prev_count as isize;
+            if let Some(obj) = base.as_object_mut() {
+                obj.insert(
+                    "post_action_observation".to_string(),
+                    json!({
+                        "window_title": snap.window_title,
+                        "window_changed": window_changed,
+                        "element_count": new_count,
+                        "element_delta": delta,
+                    }),
+                );
+            }
+            *latest_ui = Some(snap);
+        }
+        base
+    }
+
     async fn finish_browser_action<FE, FO>(
         &self,
         raw_result: String,
         coords: Option<(f32, f32)>,
+        route_mode: PerceptionMode,
         emit_event: &FE,
         emit_overlay: &FO,
     ) -> Value
@@ -727,8 +1008,9 @@ impl AgentEngine {
             let req = ApprovalRequest {
                 request_id: Uuid::new_v4().to_string(),
                 action_summary: pending.summary.clone(),
-                reason: "Vercel Labs agent-browser paused this sensitive action for your confirmation."
-                    .to_string(),
+                reason:
+                    "Vercel Labs agent-browser paused this sensitive action for your confirmation."
+                        .to_string(),
                 risk_level: RiskLevel::High,
                 norm_x: coords.map(|(x, _)| x),
                 norm_y: coords.map(|(_, y)| y),
@@ -759,10 +1041,15 @@ impl AgentEngine {
             }
         }
 
-        // Brief settle wait so async page/DOM updates render before taking snapshot.
         sleep(Duration::from_millis(220)).await;
+        let started = Instant::now();
         let snapshot = self.browser.snapshot(true, &self.killswitch).await.ok();
-        self.emit_browser_route(emit_event, "Browser");
+        self.emit_browser_route(
+            emit_event,
+            route_mode,
+            "Browser",
+            started.elapsed().as_millis() as u64,
+        );
         json!({
             "ok": true,
             "result": raw_result,
@@ -817,7 +1104,7 @@ impl AgentEngine {
                     if self.killswitch.is_aborted() {
                         break;
                     }
-                    sleep(Duration::from_millis(100)).await;
+                    sleep(Duration::from_millis(80)).await;
                 }
             } => ApprovalDecision::Denied,
         };
@@ -843,57 +1130,92 @@ impl AgentEngine {
                     .find(|e| e.runtime_id == *runtime_id)
                     .map(|e| (e.norm_x, e.norm_y))
             }),
-            ToolAction::BrowserClick { ref_id, .. }
-            | ToolAction::BrowserFill { ref_id, .. } => {
+            ToolAction::BrowserClick { ref_id, .. } | ToolAction::BrowserFill { ref_id, .. } => {
                 let b = self.browser.get_box(ref_id, &self.killswitch).await?;
-                let cx = b.x + b.width / 2.0;
-                let cy = b.y + b.height / 2.0;
-                let nx = ((cx / geom.width.max(1) as f32) * 1000.0).clamp(0.0, 1000.0);
-                let ny = ((cy / geom.height.max(1) as f32) * 1000.0).clamp(0.0, 1000.0);
-                Some((nx, ny))
+                let doc_bounds = latest_ui
+                    .as_ref()
+                    .and_then(|u| u.document_bounds)
+                    .or_else(|| tokio::task::block_in_place(active_browser_document_bounds));
+                let dpr = b.dpr.unwrap_or(1.0);
+                project_css_box_to_norm(b.x, b.y, b.width, b.height, dpr, doc_bounds, geom)
             }
             _ => None,
         }
     }
 
-    async fn run_mouse_action<FE, F>(&self, emit_event: &FE, work: F) -> Value
+    async fn run_mouse_action<FE, F>(
+        &self,
+        geom: MonitorGeometry,
+        emit_event: &FE,
+        work: F,
+    ) -> Value
     where
         FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
-        F: FnOnce(&Actuator, &FE) -> Result<(), String> + Send + 'static,
+        F: FnOnce(&Actuator, &FE, MonitorGeometry) -> Result<(), String> + Send + 'static,
     {
         let act = Arc::clone(&self.actuator);
         let emit = emit_event.clone();
-        match tokio::task::spawn_blocking(move || work(&act, &emit)).await {
+        match tokio::task::spawn_blocking(move || work(&act, &emit, geom)).await {
             Ok(Ok(())) => json!({ "ok": true }),
             Ok(Err(e)) => json!({ "ok": false, "error": e }),
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         }
     }
 
-    fn emit_browser_route<FE>(&self, emit_event: &FE, target: &str)
-    where
+    fn emit_browser_route<FE>(
+        &self,
+        emit_event: &FE,
+        mode: PerceptionMode,
+        target: &str,
+        latency_ms: u64,
+    ) where
         FE: Fn(AgentEvent),
     {
         emit_event(AgentEvent::RouteChanged {
-            mode: PerceptionMode::Browser,
+            mode,
             target_app: target.to_string(),
-            latency_ms: 0,
+            latency_ms,
             active_ref_count: self.browser.active_ref_count(),
         });
     }
 }
 
-fn is_act_only(action: &ToolAction) -> bool {
-    !matches!(
-        action,
-        ToolAction::InspectUiTree
-            | ToolAction::LocateOnScreen { .. }
-            | ToolAction::ShowArrowNote { .. }
-            | ToolAction::ShowCircleHighlight { .. }
-            | ToolAction::ShowToast { .. }
-            | ToolAction::ClearOverlays
-            | ToolAction::BrowserSnapshot { .. }
-    )
+/// Heuristic guard catching responses that claim an action succeeded right after a tool
+/// returned `ok: false`, without acknowledging any failure or block.
+pub fn looks_like_false_success_claim(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let acknowledges_failure = [
+        "failed",
+        "couldn't",
+        "could not",
+        "unable",
+        "blocked",
+        "denied",
+        "error",
+        "cannot",
+        "can't",
+        "not found",
+    ]
+    .iter()
+    .any(|w| lower.contains(w));
+
+    if acknowledges_failure {
+        return false;
+    }
+
+    [
+        "successfully",
+        "i have clicked",
+        "i clicked",
+        "i opened",
+        "i have opened",
+        "submitted",
+        "completed",
+        "done!",
+        "filled in",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
 }
 
 fn prompt_mentions_browser(prompt: &str) -> bool {
@@ -936,5 +1258,20 @@ fn build_system_prompt(mode: AgentMode) -> String {
             "Verify your action succeeded from tool output before declaring completion. Keep final replies concise."
         )
         .to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_false_success_claim;
+
+    #[test]
+    fn detects_unverified_success_claims_without_flagging_honest_failure_reports() {
+        assert!(looks_like_false_success_claim(
+            "I clicked the Submit button and completed your checkout!"
+        ));
+        assert!(!looks_like_false_success_claim(
+            "I tried to open that URL, but navigation was blocked by Airnxy's security policy."
+        ));
     }
 }

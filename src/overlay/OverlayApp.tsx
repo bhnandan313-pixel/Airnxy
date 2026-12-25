@@ -1,0 +1,239 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { ModeIndicator } from '../hud/components/ModeIndicator';
+import type {
+  AgentEvent,
+  GhostCursorPos,
+  OverlayEvent,
+  OverlayShape,
+  VisionCalloutPayload,
+} from '../types/skydive';
+import { clampCoordinate, clampRadiusPx, normalizeTtlMs } from './bounds';
+import { ArrowCallout } from './components/ArrowCallout';
+import { CircleHighlight } from './components/CircleHighlight';
+import { GhostCursor } from './components/GhostCursor';
+
+export function sanitizeOverlayShape(shape: OverlayShape): OverlayShape {
+  const ttl_ms = normalizeTtlMs(shape.ttl_ms);
+  switch (shape.kind) {
+    case 'arrow_note':
+      return {
+        ...shape,
+        norm_x: clampCoordinate(shape.norm_x),
+        norm_y: clampCoordinate(shape.norm_y),
+        ttl_ms,
+      };
+    case 'circle_highlight':
+      return {
+        ...shape,
+        norm_x: clampCoordinate(shape.norm_x),
+        norm_y: clampCoordinate(shape.norm_y),
+        radius_px: clampRadiusPx(shape.radius_px),
+        ttl_ms,
+      };
+    case 'ref_badge':
+      return {
+        ...shape,
+        norm_x: clampCoordinate(shape.norm_x),
+        norm_y: clampCoordinate(shape.norm_y),
+        ttl_ms,
+      };
+    case 'toast_banner':
+      return {
+        ...shape,
+        ttl_ms,
+      };
+  }
+}
+
+export function OverlayApp() {
+  const [shapes, setShapes] = useState<OverlayShape[]>([]);
+  const timersRef = useRef<Map<string, number>>(new Map());
+  const [ghostCursor, setGhostCursor] = useState<GhostCursorPos | null>(null);
+  const [viewport, setViewport] = useState({
+    w: window.innerWidth,
+    h: window.innerHeight,
+  });
+
+  const clearAllTimers = useCallback(() => {
+    timersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    timersRef.current.clear();
+  }, []);
+
+  const removeShape = useCallback((id: string) => {
+    const timerId = timersRef.current.get(id);
+    if (timerId !== undefined) {
+      window.clearTimeout(timerId);
+      timersRef.current.delete(id);
+    }
+    setShapes((prev) => prev.filter((s) => s.id !== id));
+  }, []);
+
+  const addShape = useCallback(
+    (rawShape: OverlayShape) => {
+      const prevTimer = timersRef.current.get(rawShape.id);
+      if (prevTimer !== undefined) {
+        window.clearTimeout(prevTimer);
+        timersRef.current.delete(rawShape.id);
+      }
+
+      const safe = sanitizeOverlayShape(rawShape);
+      setShapes((prev) => [...prev.filter((s) => s.id !== safe.id), safe]);
+
+      const timerId = window.setTimeout(() => {
+        removeShape(safe.id);
+      }, safe.ttl_ms);
+      timersRef.current.set(safe.id, timerId);
+    },
+    [removeShape],
+  );
+
+  useEffect(() => {
+    const onResize = () =>
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+    window.addEventListener('resize', onResize);
+
+    const handleOverlayEvent = (payload: OverlayEvent) => {
+      if (payload.action === 'clear') {
+        clearAllTimers();
+        setShapes([]);
+      } else if (payload.action === 'remove') {
+        removeShape(payload.id);
+      } else if (payload.action === 'add') {
+        addShape(payload.shape);
+      }
+    };
+
+    const overlayUnlisten = listen<OverlayEvent>(
+      'airnxy://overlay-event',
+      ({ payload }) => handleOverlayEvent(payload),
+    );
+
+    const legacyOverlayUnlisten = listen<OverlayEvent>(
+      'skydive:overlay',
+      ({ payload }) => handleOverlayEvent(payload),
+    );
+
+    const agentUnlisten = listen<AgentEvent>(
+      'airnxy://agent-event',
+      ({ payload }) => {
+        if (payload.type === 'ghost_cursor') {
+          setGhostCursor({
+            x: payload.x,
+            y: payload.y,
+            norm_x: payload.norm_x,
+            norm_y: payload.norm_y,
+          });
+        } else if (payload.type === 'done' || payload.type === 'aborted') {
+          setGhostCursor(null);
+        }
+      },
+    );
+
+    const cursorUnlisten = listen<GhostCursorPos>(
+      'airnxy://ghost-cursor',
+      ({ payload }) => setGhostCursor(payload),
+    );
+
+    const visionUnlisten = listen<VisionCalloutPayload>(
+      'airnxy://vision-callout',
+      ({ payload }) => {
+        addShape({
+          kind: 'arrow_note',
+          id: `vision-${crypto.randomUUID()}`,
+          norm_x: payload.norm_x,
+          norm_y: payload.norm_y,
+          text: `${payload.label} — ${payload.active_app}`,
+          color: '#22d3ee',
+          bg_color: 'rgba(9, 13, 22, 0.92)',
+          ttl_ms: 12000,
+        });
+      },
+    );
+
+    return () => {
+      window.removeEventListener('resize', onResize);
+      clearAllTimers();
+      void overlayUnlisten.then((fn) => fn());
+      void legacyOverlayUnlisten.then((fn) => fn());
+      void agentUnlisten.then((fn) => fn());
+      void cursorUnlisten.then((fn) => fn());
+      void visionUnlisten.then((fn) => fn());
+    };
+  }, [addShape, clearAllTimers, removeShape]);
+
+  return (
+    <div className="pointer-events-none fixed inset-0 bg-transparent select-none">
+      {shapes.map((shape) => {
+        if (shape.kind === 'arrow_note') {
+          return (
+            <ArrowCallout
+              key={shape.id}
+              shape={shape}
+              screenW={viewport.w}
+              screenH={viewport.h}
+            />
+          );
+        }
+        if (shape.kind === 'circle_highlight') {
+          return (
+            <CircleHighlight
+              key={shape.id}
+              shape={shape}
+              screenW={viewport.w}
+              screenH={viewport.h}
+            />
+          );
+        }
+        if (shape.kind === 'ref_badge') {
+          const nx = clampCoordinate(shape.norm_x);
+          const ny = clampCoordinate(shape.norm_y);
+          return (
+            <div
+              key={shape.id}
+              style={{
+                left: `${nx / 10}%`,
+                top: `${ny / 10}%`,
+                borderColor: shape.color,
+                boxShadow: `0 10px 36px rgba(0,0,0,0.5), 0 0 22px ${shape.color}80`,
+              }}
+              className="pointer-events-none fixed -translate-x-1/2 -translate-y-1/2 rounded-full border bg-slate-950/90 px-3 py-1.5 text-xs font-semibold text-slate-50 shadow-lg backdrop-blur-xl animate-skydive-pop"
+            >
+              <span style={{ color: shape.color }}>
+                [@{shape.ref_id.replace(/^@/, '')}]
+              </span>{' '}
+              {shape.label}
+            </div>
+          );
+        }
+        return (
+          <div
+            key={shape.id}
+            style={{
+              backgroundColor: shape.bg_color,
+              color: shape.color,
+              borderColor: `${shape.color}88`,
+              boxShadow: `0 18px 48px rgba(0,0,0,0.55), 0 0 28px ${shape.color}40`,
+            }}
+            className="pointer-events-none fixed bottom-10 left-1/2 -translate-x-1/2 rounded-full border px-6 py-3 text-sm font-medium shadow-2xl backdrop-blur-xl animate-skydive-pop"
+          >
+            {shape.text}
+          </div>
+        );
+      })}
+
+      <div className="pointer-events-none fixed top-4 right-4">
+        <ModeIndicator compact />
+      </div>
+
+      {ghostCursor && (
+        <GhostCursor
+          x={ghostCursor.x}
+          y={ghostCursor.y}
+          normX={ghostCursor.norm_x}
+          normY={ghostCursor.norm_y}
+        />
+      )}
+    </div>
+  );
+}

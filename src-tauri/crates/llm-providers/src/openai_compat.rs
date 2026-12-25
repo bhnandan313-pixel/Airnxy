@@ -1,4 +1,4 @@
-use crate::types::{ChatMessage, ProviderCallError, ProviderKind, ProviderModel};
+use crate::types::{ChatMessage, ChatRequest, ProviderCallError, ProviderKind, ProviderModel};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -158,18 +158,16 @@ pub async fn chat_completions(
     base_url: &str,
     api_key: &str,
     model: &str,
-    messages: &[Value],
-    tools: &[Value],
-    temperature: f32,
+    chat_req: &ChatRequest,
 ) -> Result<(ChatMessage, String), ProviderCallError> {
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
     let mut payload = json!({
         "model": model,
-        "temperature": temperature,
-        "messages": messages,
+        "temperature": chat_req.temperature,
+        "messages": chat_req.messages,
     });
-    if !tools.is_empty() {
-        payload["tools"] = Value::Array(tools.to_vec());
+    if !chat_req.tools.is_empty() {
+        payload["tools"] = Value::Array(chat_req.tools.clone());
         payload["tool_choice"] = Value::String("auto".to_string());
     }
     if kind == ProviderKind::Openrouter {
@@ -183,13 +181,10 @@ pub async fn chat_completions(
             .header("X-Title", "Airnxy Desktop Agent");
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ProviderCallError::RetryNext {
-            cooldown_secs: 25,
-            reason: format!("{} network/timeout: {e}", kind.display_label()),
-        })?;
+    let resp = req.send().await.map_err(|e| ProviderCallError::RetryNext {
+        cooldown_secs: 25,
+        reason: format!("{} network/timeout: {e}", kind.display_label()),
+    })?;
 
     let status = resp.status();
     let retry_after = resp
@@ -212,7 +207,10 @@ pub async fn chat_completions(
             ))),
             404 => Err(ProviderCallError::RetryNext {
                 cooldown_secs: 300,
-                reason: format!("{} model `{model}` not found (404): {body}", kind.display_label()),
+                reason: format!(
+                    "{} model `{model}` not found (404): {body}",
+                    kind.display_label()
+                ),
             }),
             429 => Err(ProviderCallError::RetryNext {
                 cooldown_secs: retry_after.clamp(15, 300),
@@ -225,22 +223,27 @@ pub async fn chat_completions(
         };
     }
 
-    let parsed = resp
-        .json::<OpenAiChatResponse>()
-        .await
-        .map_err(|e| ProviderCallError::RetryNext {
-            cooldown_secs: 20,
-            reason: format!("{} invalid completion JSON: {e}", kind.display_label()),
-        })?;
+    let parsed =
+        resp.json::<OpenAiChatResponse>()
+            .await
+            .map_err(|e| ProviderCallError::RetryNext {
+                cooldown_secs: 20,
+                reason: format!("{} invalid completion JSON: {e}", kind.display_label()),
+            })?;
 
-    let choice = parsed.choices.into_iter().next().ok_or_else(|| {
-        ProviderCallError::RetryNext {
+    let choice = parsed
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| ProviderCallError::RetryNext {
             cooldown_secs: 20,
             reason: format!("{} returned zero choices", kind.display_label()),
-        }
-    })?;
+        })?;
 
-    Ok((choice.message, parsed.model.unwrap_or_else(|| model.to_string())))
+    Ok((
+        choice.message,
+        parsed.model.unwrap_or_else(|| model.to_string()),
+    ))
 }
 
 fn is_zero_price(raw: Option<&str>) -> bool {

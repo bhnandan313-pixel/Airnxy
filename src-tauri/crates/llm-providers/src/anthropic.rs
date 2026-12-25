@@ -1,5 +1,6 @@
 use crate::types::{
-    ChatFunctionCall, ChatMessage, ChatToolCall, ProviderCallError, ProviderKind, ProviderModel,
+    ChatFunctionCall, ChatMessage, ChatRequest, ChatToolCall, ProviderCallError, ProviderKind,
+    ProviderModel,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -60,7 +61,9 @@ pub async fn list_models(
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
-        return Err(format!("Anthropic /v1/models failed (HTTP {status}): {body}"));
+        return Err(format!(
+            "Anthropic /v1/models failed (HTTP {status}): {body}"
+        ));
     }
 
     let parsed = resp
@@ -87,17 +90,15 @@ pub async fn chat_completions(
     base_url: &str,
     api_key: &str,
     model: &str,
-    messages: &[Value],
-    tools: &[Value],
-    temperature: f32,
+    chat_req: &ChatRequest,
 ) -> Result<(ChatMessage, String), ProviderCallError> {
-    let (system_prompt, anthropic_messages) = convert_messages_to_anthropic(messages);
-    let anthropic_tools = convert_tools_to_anthropic(tools);
+    let (system_prompt, anthropic_messages) = convert_messages_to_anthropic(&chat_req.messages);
+    let anthropic_tools = convert_tools_to_anthropic(&chat_req.tools);
 
     let mut payload = json!({
         "model": model,
         "max_tokens": 2048,
-        "temperature": temperature,
+        "temperature": chat_req.temperature,
         "messages": anthropic_messages,
     });
     if !system_prompt.is_empty() {
@@ -141,13 +142,13 @@ pub async fn chat_completions(
         };
     }
 
-    let parsed = resp
-        .json::<AnthropicResponse>()
-        .await
-        .map_err(|e| ProviderCallError::RetryNext {
-            cooldown_secs: 15,
-            reason: format!("Invalid Anthropic response JSON: {e}"),
-        })?;
+    let parsed =
+        resp.json::<AnthropicResponse>()
+            .await
+            .map_err(|e| ProviderCallError::RetryNext {
+                cooldown_secs: 15,
+                reason: format!("Invalid Anthropic response JSON: {e}"),
+            })?;
 
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();

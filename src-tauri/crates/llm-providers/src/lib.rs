@@ -102,9 +102,7 @@ impl ProviderRegistry {
                     .unwrap_or_else(|| self.current_base_url(input.id));
 
                 match input.id {
-                    ProviderKind::Openrouter
-                    | ProviderKind::Gemini
-                    | ProviderKind::OpencodeZen => {
+                    ProviderKind::Openrouter | ProviderKind::Gemini | ProviderKind::OpencodeZen => {
                         openai_compat::verify_api_key(&self.client, input.id, &base_url, trimmed)
                             .await?;
                     }
@@ -274,7 +272,10 @@ impl ProviderRegistry {
                 && cfg.id == ProviderKind::Openrouter
                 && !is_free_slug(&model)
             {
-                errors.push(format!("{}: paid model skipped (free-only mode)", cfg.label));
+                errors.push(format!(
+                    "{}: paid model skipped (free-only mode)",
+                    cfg.label
+                ));
                 continue;
             }
 
@@ -306,15 +307,43 @@ impl ProviderRegistry {
                 Err(err) => {
                     let reason = err.reason().to_string();
                     self.record_provider_error(cfg.id, Some(reason.clone()));
-                    if let ProviderCallError::RetryNext { cooldown_secs, .. } = &err {
-                        self.set_cooldown(&cooldown_key, *cooldown_secs);
+                    match &err {
+                        ProviderCallError::RetryNext { cooldown_secs, .. } => {
+                            self.set_cooldown(&cooldown_key, *cooldown_secs);
+                        }
+                        ProviderCallError::CreditsExhausted(_) => {
+                            self.set_cooldown(&cooldown_key, 300);
+                            if cfg.id == ProviderKind::Openrouter && !is_free_slug(&model) {
+                                let free_key = format!("{}:openrouter/free", cfg.id.key_name());
+                                if !self.is_in_cooldown(&free_key) {
+                                    if let Ok((message, model_used)) =
+                                        self.invoke_single(cfg, "openrouter/free", &request).await
+                                    {
+                                        self.record_provider_error(cfg.id, None);
+                                        return Ok(ChatResponse {
+                                            message,
+                                            provider_used: cfg.id,
+                                            model_used,
+                                            fallback_notice: Some(
+                                                "Paid OpenRouter credits exhausted; switched to openrouter/free."
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        ProviderCallError::AuthError(_) => {}
                     }
                     errors.push(format!("{}: {reason}", cfg.label));
                 }
             }
         }
 
-        Err(format!("All enabled AI providers failed: {}", errors.join(" | ")))
+        Err(format!(
+            "All enabled AI providers failed: {}",
+            errors.join(" | ")
+        ))
     }
 
     async fn invoke_single(
@@ -343,9 +372,7 @@ impl ProviderRegistry {
                     &cfg.base_url,
                     &key,
                     model,
-                    &req.messages,
-                    &req.tools,
-                    req.temperature,
+                    req,
                 )
                 .await
             }
@@ -353,16 +380,7 @@ impl ProviderRegistry {
                 let key = secret.ok_or_else(|| {
                     ProviderCallError::AuthError("Missing Anthropic API key".to_string())
                 })?;
-                anthropic::chat_completions(
-                    &self.client,
-                    &cfg.base_url,
-                    &key,
-                    model,
-                    &req.messages,
-                    &req.tools,
-                    req.temperature,
-                )
-                .await
+                anthropic::chat_completions(&self.client, &cfg.base_url, &key, model, req).await
             }
             ProviderKind::OpencodeLocal => {
                 opencode_local::chat_completions(
@@ -520,7 +538,7 @@ mod tests {
     #[test]
     fn parses_opencode_bridged_tool_calls_and_final_answers() {
         let tool_reply = parse_bridged_tool_response(
-            "```json\n{\"tool_calls\":[{\"name\":\"browser_open\",\"arguments\":{\"url\":\"[https://example.com](https://example.com)\"}}]}\n```",
+            "```json\n{\"tool_calls\":[{\"name\":\"browser_open\",\"arguments\":{\"url\":\"https://example.com\"}}]}\n```",
         );
         assert_eq!(tool_reply.tool_calls.len(), 1);
         assert_eq!(tool_reply.tool_calls[0].function.name, "browser_open");

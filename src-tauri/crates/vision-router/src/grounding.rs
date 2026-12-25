@@ -46,6 +46,7 @@ pub struct GroundingResult {
     pub provider_used: String,
     pub model_used: String,
     pub zoom_refined: bool,
+    pub latency_ms: u64,
     pub elements: Vec<GroundedElement>,
 }
 
@@ -208,8 +209,34 @@ pub fn jpeg_to_data_url(jpeg_bytes: &[u8]) -> String {
     format!("data:image/jpeg;base64,{}", STANDARD.encode(jpeg_bytes))
 }
 
-/// Extracts the outermost JSON object from responses that include prose or code fences.
+/// UTF-8 safe character preview that never panics on multi-byte character boundaries.
+pub fn preview_chars(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in raw.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Extracts a JSON object from responses that may include prose or markdown code fences.
 pub fn extract_json_object(raw: &str) -> Option<&str> {
+    if let Some(fence_start) = raw.find("```") {
+        let after_ticks = &raw[fence_start + 3..];
+        let body_offset = after_ticks.find('\n').map(|idx| idx + 1).unwrap_or(0);
+        let after_header = &after_ticks[body_offset..];
+        if let Some(fence_end) = after_header.find("```") {
+            let fenced = &after_header[..fence_end];
+            if let (Some(s), Some(e)) = (fenced.find('{'), fenced.rfind('}')) {
+                if e >= s {
+                    return Some(&fenced[s..=e]);
+                }
+            }
+        }
+    }
     let start = raw.find('{')?;
     let end = raw.rfind('}')?;
     (end >= start).then_some(&raw[start..=end])
@@ -228,7 +255,8 @@ fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_json_object, norm_to_screen_px, safe_clamp_norm, RawVisionResponse,
+        extract_json_object, norm_to_screen_px, preview_chars, safe_clamp_norm, CropWindow,
+        RawVisionResponse,
     };
 
     #[test]
@@ -240,12 +268,30 @@ mod tests {
     }
 
     #[test]
-    fn parses_json_wrapped_in_prose_and_defaults_missing_fields() {
-        let raw = "Here is the element:\n```json\n{\"elements\":[{\"label\":\"Save\",\"x\":512,\"y\":310}]}\n```\nDone!";
+    fn remaps_2x_crop_window_points_and_bboxes() {
+        let crop = CropWindow {
+            x0: 250.0,
+            y0: 250.0,
+            width: 500.0,
+            height: 500.0,
+        };
+        let (fx, fy) = crop.remap_point(500.0, 500.0);
+        assert_eq!((fx, fy), (500.0, 500.0));
+        let bbox = crop.remap_bbox([0.0, 0.0, 1000.0, 1000.0]);
+        assert_eq!(bbox, [250.0, 250.0, 750.0, 750.0]);
+    }
+
+    #[test]
+    fn parses_json_wrapped_in_prose_and_handles_multibyte_previews() {
+        let raw = "Note {hint}:\n```json\n{\"elements\":[{\"label\":\"Save\",\"x\":512,\"y\":310}]}\n```\nDone!";
         let slice = extract_json_object(raw).unwrap();
         let parsed: RawVisionResponse = serde_json::from_str(slice).unwrap();
         assert_eq!(parsed.elements.len(), 1);
         assert_eq!(parsed.elements[0].id, "el_1");
         assert_eq!(parsed.elements[0].label, "Save");
+
+        let multibyte = format!("{}☕日本語", "a".repeat(159));
+        let preview = preview_chars(&multibyte, 160);
+        assert!(preview.contains('☕'));
     }
 }

@@ -3160,7 +3160,6 @@ dependencies = [
 name = "os-engine"
 version = "0.2.0"
 dependencies = [
- "base64 0.22.1",
  "enigo",
  "image",
  "rdev",
@@ -5185,9 +5184,11 @@ dependencies = [
  "base64 0.22.1",
  "image",
  "llm-providers",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
