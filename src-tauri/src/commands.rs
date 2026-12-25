@@ -32,6 +32,7 @@ pub const LEGACY_OVERLAY_CHANNEL: &str = "skydive:overlay";
 pub const ROUTE_EVENT_CHANNEL: &str = "perception_route_changed";
 pub const KILLSWITCH_EVENT_CHANNEL: &str = "airnxy://killswitch";
 pub const VISION_CALLOUT_CHANNEL: &str = "airnxy://vision-callout";
+pub const VISION_SCANNING_CHANNEL: &str = "airnxy://vision-scanning";
 pub const FAILOVER_EVENT_CHANNEL: &str = "airnxy://failover";
 pub const AGENT_PAUSED_CHANNEL: &str = "airnxy://agent-paused";
 pub const HISTORY_UPDATED_CHANNEL: &str = "airnxy://history-updated";
@@ -63,6 +64,12 @@ pub struct VisionCalloutPayload {
     pub screen_x: i32,
     pub screen_y: i32,
     pub active_app: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VisionScanningPayload {
+    pub active: bool,
+    pub label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -167,6 +174,8 @@ async fn spawn_agent_run(
         let steps_for_events = Arc::clone(&steps_buf);
         let status_for_events = Arc::clone(&terminal_status);
         let msg_for_events = Arc::clone(&final_message);
+        let vision_active = Arc::new(AtomicBool::new(false));
+        let vision_active_for_events = Arc::clone(&vision_active);
 
         agent
             .run_prompt_with_options(
@@ -177,12 +186,41 @@ async fn spawn_agent_run(
                 move |event| {
                     let _ = app_for_events.emit(AGENT_EVENT_CHANNEL, &event);
                     match &event {
+                        AgentEvent::Status { stage, message, .. } => {
+                            if stage == "vision" {
+                                vision_active_for_events.store(true, Ordering::SeqCst);
+                                let _ = app_for_events.emit(
+                                    VISION_SCANNING_CHANNEL,
+                                    VisionScanningPayload {
+                                        active: true,
+                                        label: Some(message.clone()),
+                                    },
+                                );
+                            } else if vision_active_for_events.swap(false, Ordering::SeqCst) {
+                                let _ = app_for_events.emit(
+                                    VISION_SCANNING_CHANNEL,
+                                    VisionScanningPayload {
+                                        active: false,
+                                        label: None,
+                                    },
+                                );
+                            }
+                        }
                         AgentEvent::RouteChanged {
                             mode,
                             target_app,
                             latency_ms,
                             active_ref_count,
                         } => {
+                            if vision_active_for_events.swap(false, Ordering::SeqCst) {
+                                let _ = app_for_events.emit(
+                                    VISION_SCANNING_CHANNEL,
+                                    VisionScanningPayload {
+                                        active: false,
+                                        label: None,
+                                    },
+                                );
+                            }
                             let _ = app_for_events.emit(
                                 ROUTE_EVENT_CHANNEL,
                                 PerceptionRouteEvent {
@@ -192,6 +230,17 @@ async fn spawn_agent_run(
                                     active_ref_count: *active_ref_count,
                                 },
                             );
+                        }
+                        AgentEvent::Paused { .. } | AgentEvent::Done => {
+                            if vision_active_for_events.swap(false, Ordering::SeqCst) {
+                                let _ = app_for_events.emit(
+                                    VISION_SCANNING_CHANNEL,
+                                    VisionScanningPayload {
+                                        active: false,
+                                        label: None,
+                                    },
+                                );
+                            }
                         }
                         AgentEvent::ProviderFailover {
                             from_provider,
@@ -222,6 +271,15 @@ async fn spawn_agent_run(
                             }
                         }
                         AgentEvent::Aborted { reason } => {
+                            if vision_active_for_events.swap(false, Ordering::SeqCst) {
+                                let _ = app_for_events.emit(
+                                    VISION_SCANNING_CHANNEL,
+                                    VisionScanningPayload {
+                                        active: false,
+                                        label: None,
+                                    },
+                                );
+                            }
                             if let Ok(mut st) = status_for_events.lock() {
                                 *st = HistoryStatus::Aborted;
                             }
@@ -232,6 +290,15 @@ async fn spawn_agent_run(
                             }
                         }
                         AgentEvent::Error { message } => {
+                            if vision_active_for_events.swap(false, Ordering::SeqCst) {
+                                let _ = app_for_events.emit(
+                                    VISION_SCANNING_CHANNEL,
+                                    VisionScanningPayload {
+                                        active: false,
+                                        label: None,
+                                    },
+                                );
+                            }
                             if let Ok(mut st) = status_for_events.lock() {
                                 *st = HistoryStatus::Failed;
                             }
@@ -247,6 +314,16 @@ async fn spawn_agent_run(
                 },
             )
             .await;
+
+        if vision_active.swap(false, Ordering::SeqCst) {
+            let _ = app.emit(
+                VISION_SCANNING_CHANNEL,
+                VisionScanningPayload {
+                    active: false,
+                    label: None,
+                },
+            );
+        }
 
         let recorded_entry = ActionHistoryEntry {
             id: Uuid::new_v4().to_string(),
@@ -381,6 +458,13 @@ pub fn emergency_stop(app: AppHandle, state: State<'_, OsEngineState>) {
     tauri::async_runtime::spawn(async move {
         browser.shutdown().await;
     });
+    let _ = app.emit(
+        VISION_SCANNING_CHANNEL,
+        VisionScanningPayload {
+            active: false,
+            label: None,
+        },
+    );
     let _ = app.emit(KILLSWITCH_EVENT_CHANNEL, AbortReason::ManualStop);
 }
 
@@ -404,23 +488,44 @@ pub async fn locate_ui_element(
     zoom_precision: Option<bool>,
     draw_overlay: Option<bool>,
 ) -> Result<GroundingResult, String> {
-    let frame =
-        tauri::async_runtime::spawn_blocking(|| ScreenCapturer::default().capture_primary())
-            .await
-            .map_err(|e| format!("Screen capture task failed: {e}"))??;
+    let _ = app.emit(
+        VISION_SCANNING_CHANNEL,
+        VisionScanningPayload {
+            active: true,
+            label: Some(format!("Reading screen for '{query}'...")),
+        },
+    );
 
-    let result = state
-        .vision
-        .locate_on_screen(
-            frame.jpeg_bytes,
-            frame.geometry.origin_x,
-            frame.geometry.origin_y,
-            frame.geometry.width,
-            frame.geometry.height,
-            &query,
-            zoom_precision.unwrap_or(false),
-        )
-        .await?;
+    let outcome: Result<GroundingResult, String> = async {
+        let frame =
+            tauri::async_runtime::spawn_blocking(|| ScreenCapturer::default().capture_primary())
+                .await
+                .map_err(|e| format!("Screen capture task failed: {e}"))??;
+
+        state
+            .vision
+            .locate_on_screen(
+                frame.jpeg_bytes,
+                frame.geometry.origin_x,
+                frame.geometry.origin_y,
+                frame.geometry.width,
+                frame.geometry.height,
+                &query,
+                zoom_precision.unwrap_or(false),
+            )
+            .await
+    }
+    .await;
+
+    let _ = app.emit(
+        VISION_SCANNING_CHANNEL,
+        VisionScanningPayload {
+            active: false,
+            label: None,
+        },
+    );
+
+    let result = outcome?;
 
     if draw_overlay.unwrap_or(true) {
         if let Some(hit) = result.elements.first() {

@@ -11,11 +11,13 @@ import type {
   OverlayEvent,
   OverlayShape,
   VisionCalloutPayload,
+  VisionScanningPayload,
 } from '../types/skydive';
 import { clampCoordinate, clampRadiusPx, normalizeTtlMs } from './bounds';
 import { ArrowCallout } from './components/ArrowCallout';
 import { CircleHighlight } from './components/CircleHighlight';
 import { GhostCursor } from './components/GhostCursor';
+import { VisionCornerWaves } from './components/VisionCornerWaves';
 
 export function sanitizeOverlayShape(shape: OverlayShape): OverlayShape {
   const ttl_ms = normalizeTtlMs(shape.ttl_ms);
@@ -67,17 +69,30 @@ export interface OverlayAppProps {
   initialShapes?: OverlayShape[];
   initialGhostCursor?: GhostCursorPos | null;
   initialAccentPreset?: AccentPreset;
+  initialVisionScanning?: boolean;
+  initialVisionLabel?: string | null;
 }
+
+const VISION_SCAN_SAFETY_TIMEOUT_MS = 30_000;
 
 export function OverlayApp({
   initialShapes = [],
   initialGhostCursor = null,
   initialAccentPreset = 'cyan',
+  initialVisionScanning = false,
+  initialVisionLabel = null,
 }: OverlayAppProps) {
   const [shapes, setShapes] = useState<OverlayShape[]>(() =>
     initialShapes.map(sanitizeOverlayShape),
   );
   const timersRef = useRef<Map<string, number>>(new Map());
+  const visionTimeoutRef = useRef<number | null>(null);
+  const [visionScanning, setVisionScanning] = useState<boolean>(
+    initialVisionScanning,
+  );
+  const [visionLabel, setVisionLabel] = useState<string | null>(
+    initialVisionLabel,
+  );
   const [ghostCursor, setGhostCursor] = useState<GhostCursorPos | null>(
     initialGhostCursor,
   );
@@ -97,6 +112,30 @@ export function OverlayApp({
     timersRef.current.forEach((timerId) => window.clearTimeout(timerId));
     timersRef.current.clear();
   }, []);
+
+  const clearVisionTimer = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    if (visionTimeoutRef.current !== null) {
+      window.clearTimeout(visionTimeoutRef.current);
+      visionTimeoutRef.current = null;
+    }
+  }, []);
+
+  const updateVisionScanning = useCallback(
+    (active: boolean, label?: string | null) => {
+      clearVisionTimer();
+      setVisionScanning(active);
+      setVisionLabel(active ? (label ?? null) : null);
+      if (active && typeof window !== 'undefined') {
+        visionTimeoutRef.current = window.setTimeout(() => {
+          visionTimeoutRef.current = null;
+          setVisionScanning(false);
+          setVisionLabel(null);
+        }, VISION_SCAN_SAFETY_TIMEOUT_MS);
+      }
+    },
+    [clearVisionTimer],
+  );
 
   const removeShape = useCallback((id: string) => {
     if (typeof window !== 'undefined') {
@@ -181,11 +220,35 @@ export function OverlayApp({
             norm_x: payload.norm_x,
             norm_y: payload.norm_y,
           });
+        } else if (payload.type === 'status') {
+          if (payload.stage === 'vision') {
+            updateVisionScanning(true, payload.message);
+          } else {
+            updateVisionScanning(false, null);
+          }
+        } else if (
+          payload.type === 'route_changed' ||
+          payload.type === 'error' ||
+          payload.type === 'paused'
+        ) {
+          updateVisionScanning(false, null);
         } else if (payload.type === 'done' || payload.type === 'aborted') {
           setGhostCursor(null);
+          updateVisionScanning(false, null);
         }
       },
     );
+
+    const visionScanningUnlisten = listen<VisionScanningPayload>(
+      'airnxy://vision-scanning',
+      ({ payload }) => {
+        updateVisionScanning(payload.active, payload.label ?? null);
+      },
+    );
+
+    const killswitchUnlisten = listen('airnxy://killswitch', () => {
+      updateVisionScanning(false, null);
+    });
 
     const cursorUnlisten = listen<GhostCursorPos>(
       'airnxy://ghost-cursor',
@@ -214,20 +277,35 @@ export function OverlayApp({
     return () => {
       window.removeEventListener('resize', onResize);
       clearAllTimers();
+      clearVisionTimer();
       void settingsUnlisten.then((fn) => fn());
       void overlayUnlisten.then((fn) => fn());
       void legacyOverlayUnlisten.then((fn) => fn());
       void agentUnlisten.then((fn) => fn());
+      void visionScanningUnlisten.then((fn) => fn());
+      void killswitchUnlisten.then((fn) => fn());
       void cursorUnlisten.then((fn) => fn());
       void visionUnlisten.then((fn) => fn());
     };
-  }, [addShape, clearAllTimers, removeShape]);
+  }, [
+    addShape,
+    clearAllTimers,
+    clearVisionTimer,
+    removeShape,
+    updateVisionScanning,
+  ]);
 
   const activeAccentHex =
     ACCENT_PRESETS[accentPreset]?.hex ?? ACCENT_PRESETS.cyan.hex;
 
   return (
     <div className="pointer-events-none fixed inset-0 bg-transparent select-none">
+      <VisionCornerWaves
+        active={visionScanning}
+        accentColor={activeAccentHex}
+        label={visionLabel}
+      />
+
       {shapes.map((rawShape) => {
         const color = resolveOverlayAccentColor(rawShape.color, accentPreset);
         const shape = { ...rawShape, color };

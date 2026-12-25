@@ -318,6 +318,11 @@ export interface VisionCalloutPayload {
   active_app: string;
 }
 
+export interface VisionScanningPayload {
+  active: boolean;
+  label?: string | null;
+}
+
 export type AgentEvent =
   | {
       type: 'status';

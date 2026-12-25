@@ -979,8 +979,22 @@ impl AgentEngine {
 
                 let screen = match capture {
                     Ok(Ok(cap)) => cap,
-                    Ok(Err(e)) => return json!({ "ok": false, "error": e }),
+                    Ok(Err(e)) => {
+                        emit_event(AgentEvent::Status {
+                            stage: "thinking".to_string(),
+                            message: "Vision scan ended; continuing...".to_string(),
+                            provider: active_provider,
+                            model: active_model.clone(),
+                        });
+                        return json!({ "ok": false, "error": e });
+                    }
                     Err(e) => {
+                        emit_event(AgentEvent::Status {
+                            stage: "thinking".to_string(),
+                            message: "Vision scan ended; continuing...".to_string(),
+                            provider: active_provider,
+                            model: active_model.clone(),
+                        });
                         return json!({ "ok": false, "error": format!("Capture panic: {e}") });
                     }
                 };
@@ -1033,7 +1047,15 @@ impl AgentEngine {
                         });
                         json!({ "ok": true, "result": res })
                     }
-                    Err(e) => json!({ "ok": false, "error": e }),
+                    Err(e) => {
+                        emit_event(AgentEvent::Status {
+                            stage: "thinking".to_string(),
+                            message: "Vision scan ended; continuing...".to_string(),
+                            provider: active_provider,
+                            model: active_model.clone(),
+                        });
+                        json!({ "ok": false, "error": e })
+                    }
                 }
             }
             ToolAction::ShowArrowNote {

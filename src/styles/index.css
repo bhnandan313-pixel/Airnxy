@@ -198,3 +198,62 @@ body.workspace-body #root,
 ::selection {
   background: rgba(34, 211, 238, 0.35);
 }
+
+@keyframes vision-corner-wave {
+  0% {
+    transform: scale(0.18);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(1.18);
+    opacity: 0;
+  }
+}
+
+@keyframes vision-corner-breathe {
+  0%,
+  100% {
+    opacity: 0.45;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 0.9;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes vision-waves-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.animate-vision-corner-wave {
+  animation: vision-corner-wave 2.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.animate-vision-corner-breathe {
+  animation: vision-corner-breathe 2.4s ease-in-out infinite;
+}
+
+.animate-vision-waves-in {
+  animation: vision-waves-fade-in 0.22s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-vision-corner-wave {
+    animation: none;
+    opacity: 0.35;
+  }
+
+  .animate-vision-corner-breathe {
+    animation: none;
+    opacity: 0.5;
+  }
+}

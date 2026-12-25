@@ -111,4 +111,27 @@ describe('OverlayApp SSR rendering', () => {
     expect(html).toContain('[@e12]');
     expect(html).toContain('#34d399');
   });
+
+  it('hides vision corner waves by default when visionScanning is inactive', () => {
+    const html = renderToStaticMarkup(createElement(OverlayApp));
+    expect(html).not.toContain('data-testid="vision-corner-waves"');
+  });
+
+  it('renders all four animated corner waves when visionScanning is active', () => {
+    const html = renderToStaticMarkup(
+      createElement(OverlayApp, {
+        initialVisionScanning: true,
+        initialVisionLabel: "Locating 'Play' on screen...",
+        initialAccentPreset: 'emerald',
+      }),
+    );
+
+    expect(html).toContain('data-testid="vision-corner-waves"');
+    expect(html).toContain('data-corner="top-left"');
+    expect(html).toContain('data-corner="top-right"');
+    expect(html).toContain('data-corner="bottom-left"');
+    expect(html).toContain('data-corner="bottom-right"');
+    expect(html).toContain("Locating &#x27;Play&#x27; on screen...");
+    expect(html).toContain('#34d399');
+  });
 });
