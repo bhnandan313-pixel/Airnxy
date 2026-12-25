@@ -1,12 +1,26 @@
+use crate::provider_trait::{sanitize_error_text, ProviderContext, ProviderTrait, StreamSender};
 use crate::types::{
-    ChatFunctionCall, ChatMessage, ChatToolCall, ProviderCallError, ProviderKind, ProviderModel,
+    now_unix_ms, ChatFunctionCall, ChatMessage, ChatRequest, ChatToolCall, HealthStatus,
+    ProviderCallError, ProviderHealth, ProviderKind, ProviderModel, ProviderStreamChunk,
+    RedactedSecret,
 };
+use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static NEXT_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Default)]
+pub struct OpencodeLocalProvider;
+
+impl OpencodeLocalProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
 
 #[derive(Deserialize)]
 struct SessionCreateResponse {
@@ -17,6 +31,127 @@ struct SessionCreateResponse {
 struct OpenCodeMessageResponse {
     #[serde(default)]
     parts: Vec<Value>,
+}
+
+#[async_trait]
+impl ProviderTrait for OpencodeLocalProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpencodeLocal
+    }
+
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    async fn health_check(&self, ctx: &ProviderContext) -> ProviderHealth {
+        let checked_at_ms = now_unix_ms();
+        let base = ctx.clean_base_url();
+        let url = format!("{base}/provider");
+        let username = ctx.headers.get("X-Opencode-Username").map(String::as_str);
+        let password = ctx.api_key.as_ref().map(|s| s.expose());
+        let started = Instant::now();
+
+        match apply_basic_auth(ctx.client.get(&url), username, password)
+            .timeout(ctx.timeout.min(Duration::from_secs(5)))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let status = resp.status();
+                if status.is_success() {
+                    ProviderHealth {
+                        id: ProviderKind::OpencodeLocal,
+                        status: HealthStatus::Green,
+                        latency_ms: Some(latency_ms),
+                        message: Some(format!("OpenCode Local connected ({latency_ms} ms)")),
+                        checked_at_ms,
+                    }
+                } else {
+                    let health_status = if matches!(status.as_u16(), 401 | 403) {
+                        HealthStatus::Red
+                    } else {
+                        HealthStatus::Yellow
+                    };
+                    ProviderHealth {
+                        id: ProviderKind::OpencodeLocal,
+                        status: health_status,
+                        latency_ms: Some(latency_ms),
+                        message: Some(format!("OpenCode Local HTTP {status}")),
+                        checked_at_ms,
+                    }
+                }
+            }
+            Err(e) => ProviderHealth {
+                id: ProviderKind::OpencodeLocal,
+                status: HealthStatus::Red,
+                latency_ms: None,
+                message: Some(sanitize_error_text(&e.to_string(), ctx.api_key.as_ref())),
+                checked_at_ms,
+            },
+        }
+    }
+
+    async fn list_models(&self, ctx: &ProviderContext) -> Result<Vec<ProviderModel>, String> {
+        let username = ctx.headers.get("X-Opencode-Username").map(String::as_str);
+        let password = ctx.api_key.as_ref().map(|s| s.expose());
+        list_models_with_timeout(
+            &ctx.client,
+            ctx.clean_base_url(),
+            username,
+            password,
+            ctx.timeout,
+        )
+        .await
+    }
+
+    async fn chat_completion(
+        &self,
+        ctx: &ProviderContext,
+        model: &str,
+        request: &ChatRequest,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
+        let username = ctx.headers.get("X-Opencode-Username").map(String::as_str);
+        let password = ctx.api_key.as_ref().map(|s| s.expose());
+        chat_completions_with_timeout(
+            &ctx.client,
+            ctx.clean_base_url(),
+            username,
+            password,
+            model,
+            &request.messages,
+            &request.tools,
+            ctx.timeout,
+        )
+        .await
+    }
+
+    async fn chat_completion_stream(
+        &self,
+        ctx: &ProviderContext,
+        model: &str,
+        request: &ChatRequest,
+        on_chunk: StreamSender,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
+        let (msg, used_model) = self.chat_completion(ctx, model, request).await?;
+        if let Some(ref text) = msg.content {
+            if !text.is_empty() {
+                on_chunk(ProviderStreamChunk {
+                    provider: ProviderKind::OpencodeLocal,
+                    model: used_model.clone(),
+                    delta_text: Some(text.clone()),
+                    done: false,
+                });
+            }
+        }
+        on_chunk(ProviderStreamChunk {
+            provider: ProviderKind::OpencodeLocal,
+            model: used_model.clone(),
+            delta_text: None,
+            done: true,
+        });
+        Ok((msg, used_model))
+    }
 }
 
 fn apply_basic_auth(
@@ -38,7 +173,27 @@ pub async fn list_models(
     username: Option<&str>,
     password: Option<&str>,
 ) -> Result<Vec<ProviderModel>, String> {
+    list_models_with_timeout(
+        client,
+        base_url,
+        username,
+        password,
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+async fn list_models_with_timeout(
+    client: &Client,
+    base_url: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    timeout: Duration,
+) -> Result<Vec<ProviderModel>, String> {
     let base = base_url.trim_end_matches('/');
+    let secret = password
+        .filter(|p| !p.trim().is_empty())
+        .map(RedactedSecret::new);
     let endpoints = [
         format!("{base}/provider"),
         format!("{base}/config/providers"),
@@ -48,12 +203,16 @@ pub async fn list_models(
     let mut last_err = String::new();
     for url in endpoints {
         let resp = match apply_basic_auth(client.get(&url), username, password)
+            .timeout(timeout)
             .send()
             .await
         {
             Ok(r) => r,
             Err(e) => {
-                last_err = format!("Could not reach OpenCode server at {base}: {e}");
+                last_err = sanitize_error_text(
+                    &format!("Could not reach OpenCode server at {base}: {e}"),
+                    secret.as_ref(),
+                );
                 continue;
             }
         };
@@ -90,29 +249,61 @@ pub async fn chat_completions(
     messages: &[Value],
     tools: &[Value],
 ) -> Result<(ChatMessage, String), ProviderCallError> {
+    chat_completions_with_timeout(
+        client,
+        base_url,
+        username,
+        password,
+        model_spec,
+        messages,
+        tools,
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_completions_with_timeout(
+    client: &Client,
+    base_url: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    model_spec: &str,
+    messages: &[Value],
+    tools: &[Value],
+    timeout: Duration,
+) -> Result<(ChatMessage, String), ProviderCallError> {
     let base = base_url.trim_end_matches('/');
+    let secret = password
+        .filter(|p| !p.trim().is_empty())
+        .map(RedactedSecret::new);
 
     // 1. Create a lightweight ephemeral session for this step.
     let session_url = format!("{base}/session");
     let create_resp = apply_basic_auth(client.post(&session_url), username, password)
+        .timeout(timeout)
         .json(&json!({ "title": "Airnxy Desktop Step" }))
         .send()
         .await
         .map_err(|e| ProviderCallError::RetryNext {
             cooldown_secs: 20,
-            reason: format!("OpenCode local server unreachable at {base}: {e}"),
+            reason: sanitize_error_text(
+                &format!("OpenCode local server unreachable at {base}: {e}"),
+                secret.as_ref(),
+            ),
         })?;
 
     if !create_resp.status().is_success() {
         let status = create_resp.status();
         let body = create_resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_error_text(&body, secret.as_ref());
         return match status.as_u16() {
             401 | 403 => Err(ProviderCallError::AuthError(format!(
-                "OpenCode local Basic Auth rejected (HTTP {status}): {body}"
+                "OpenCode local Basic Auth rejected (HTTP {status}): {safe_body}"
             ))),
             _ => Err(ProviderCallError::RetryNext {
                 cooldown_secs: 20,
-                reason: format!("OpenCode /session failed (HTTP {status}): {body}"),
+                reason: format!("OpenCode /session failed (HTTP {status}): {safe_body}"),
             }),
         };
     }
@@ -141,20 +332,25 @@ pub async fn chat_completions(
 
     let msg_url = format!("{base}/session/{}/message", session.id);
     let msg_resp = apply_basic_auth(client.post(&msg_url), username, password)
+        .timeout(timeout)
         .json(&body)
         .send()
         .await
         .map_err(|e| ProviderCallError::RetryNext {
             cooldown_secs: 25,
-            reason: format!("OpenCode message request failed: {e}"),
+            reason: sanitize_error_text(
+                &format!("OpenCode message request failed: {e}"),
+                secret.as_ref(),
+            ),
         })?;
 
     if !msg_resp.status().is_success() {
         let status = msg_resp.status();
         let err_body = msg_resp.text().await.unwrap_or_default();
+        let safe_body = sanitize_error_text(&err_body, secret.as_ref());
         return Err(ProviderCallError::RetryNext {
             cooldown_secs: 30,
-            reason: format!("OpenCode /message failed (HTTP {status}): {err_body}"),
+            reason: format!("OpenCode /message failed (HTTP {status}): {safe_body}"),
         });
     }
 

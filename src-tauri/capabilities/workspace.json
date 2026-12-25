@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "workspace-capability",
+  "description": "Permissions for the OpenBot-style Airnxy Workspace window",
+  "windows": ["workspace"],
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-close",
+    "opener:allow-open-url"
+  ]
+}

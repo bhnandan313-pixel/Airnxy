@@ -1,5 +1,7 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { sanitizeOverlayShape } from './OverlayApp';
+import { OverlayApp, resolveOverlayAccentColor, sanitizeOverlayShape } from './OverlayApp';
 import { DEFAULT_TTL_MS, MAX_TTL_MS, MIN_RADIUS_PX, MIN_TTL_MS } from './bounds';
 
 describe('OverlayApp shape sanitization', () => {
@@ -53,5 +55,60 @@ describe('OverlayApp shape sanitization', () => {
       expect(circle.radius_px).toBe(MIN_RADIUS_PX);
       expect(circle.ttl_ms).toBe(MIN_TTL_MS);
     }
+  });
+
+  it('resolves accent presets for default callouts while keeping custom colors', () => {
+    expect(resolveOverlayAccentColor('#22d3ee', 'emerald')).toBe('#34d399');
+    expect(resolveOverlayAccentColor('#22d3ee', 'slate')).toBe('#94a3b8');
+    expect(resolveOverlayAccentColor('#f59e0b', 'emerald')).toBe('#f59e0b');
+  });
+});
+
+describe('OverlayApp SSR rendering', () => {
+  it('renders Teach/Point arrow notes, circle highlights, ref badges, and ghost cursor', () => {
+    const html = renderToStaticMarkup(
+      createElement(OverlayApp, {
+        initialAccentPreset: 'emerald',
+        initialGhostCursor: { x: 400, y: 300, norm_x: 420, norm_y: 350 },
+        initialShapes: [
+          {
+            kind: 'arrow_note',
+            id: 'teach-1',
+            norm_x: 300,
+            norm_y: 400,
+            text: 'Click Compose to start a draft',
+            color: '#22d3ee',
+            bg_color: 'rgba(9, 13, 22, 0.92)',
+            ttl_ms: 10000,
+          },
+          {
+            kind: 'circle_highlight',
+            id: 'teach-2',
+            norm_x: 650,
+            norm_y: 250,
+            radius_px: 48,
+            label: 'Settings gear',
+            color: '#22d3ee',
+            ttl_ms: 10000,
+          },
+          {
+            kind: 'ref_badge',
+            id: 'ref-1',
+            norm_x: 500,
+            norm_y: 500,
+            ref_id: 'e12',
+            label: 'Send',
+            color: '#f59e0b',
+            ttl_ms: 8000,
+          },
+        ],
+      }),
+    );
+
+    expect(html).toContain('Skydive · Teach');
+    expect(html).toContain('Click Compose to start a draft');
+    expect(html).toContain('Settings gear');
+    expect(html).toContain('[@e12]');
+    expect(html).toContain('#34d399');
   });
 });

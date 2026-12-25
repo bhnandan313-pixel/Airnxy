@@ -1,8 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { ModeIndicator } from '../hud/components/ModeIndicator';
+import { ACCENT_PRESETS } from '../hud/hudState';
 import type {
+  AccentPreset,
   AgentEvent,
+  AppSettings,
   GhostCursorPos,
   OverlayEvent,
   OverlayShape,
@@ -46,44 +50,84 @@ export function sanitizeOverlayShape(shape: OverlayShape): OverlayShape {
   }
 }
 
-export function OverlayApp() {
-  const [shapes, setShapes] = useState<OverlayShape[]>([]);
+export function resolveOverlayAccentColor(
+  shapeColor: string,
+  preset: AccentPreset,
+): string {
+  const presetHex = ACCENT_PRESETS[preset]?.hex ?? ACCENT_PRESETS.cyan.hex;
+  // Preserve explicit non-default colors (e.g., amber/rose safety callouts);
+  // map the default cyan accent to the active AppearanceSettings preset.
+  if (!shapeColor || shapeColor.toLowerCase() === '#22d3ee') {
+    return presetHex;
+  }
+  return shapeColor;
+}
+
+export interface OverlayAppProps {
+  initialShapes?: OverlayShape[];
+  initialGhostCursor?: GhostCursorPos | null;
+  initialAccentPreset?: AccentPreset;
+}
+
+export function OverlayApp({
+  initialShapes = [],
+  initialGhostCursor = null,
+  initialAccentPreset = 'cyan',
+}: OverlayAppProps) {
+  const [shapes, setShapes] = useState<OverlayShape[]>(() =>
+    initialShapes.map(sanitizeOverlayShape),
+  );
   const timersRef = useRef<Map<string, number>>(new Map());
-  const [ghostCursor, setGhostCursor] = useState<GhostCursorPos | null>(null);
-  const [viewport, setViewport] = useState({
-    w: window.innerWidth,
-    h: window.innerHeight,
-  });
+  const [ghostCursor, setGhostCursor] = useState<GhostCursorPos | null>(
+    initialGhostCursor,
+  );
+  const [accentPreset, setAccentPreset] =
+    useState<AccentPreset>(initialAccentPreset);
+  const accentPresetRef = useRef<AccentPreset>(initialAccentPreset);
+  accentPresetRef.current = accentPreset;
+
+  const [viewport, setViewport] = useState(() =>
+    typeof window !== 'undefined'
+      ? { w: window.innerWidth, h: window.innerHeight }
+      : { w: 1920, h: 1080 },
+  );
 
   const clearAllTimers = useCallback(() => {
+    if (typeof window === 'undefined') return;
     timersRef.current.forEach((timerId) => window.clearTimeout(timerId));
     timersRef.current.clear();
   }, []);
 
   const removeShape = useCallback((id: string) => {
-    const timerId = timersRef.current.get(id);
-    if (timerId !== undefined) {
-      window.clearTimeout(timerId);
-      timersRef.current.delete(id);
+    if (typeof window !== 'undefined') {
+      const timerId = timersRef.current.get(id);
+      if (timerId !== undefined) {
+        window.clearTimeout(timerId);
+        timersRef.current.delete(id);
+      }
     }
     setShapes((prev) => prev.filter((s) => s.id !== id));
   }, []);
 
   const addShape = useCallback(
     (rawShape: OverlayShape) => {
-      const prevTimer = timersRef.current.get(rawShape.id);
-      if (prevTimer !== undefined) {
-        window.clearTimeout(prevTimer);
-        timersRef.current.delete(rawShape.id);
+      if (typeof window !== 'undefined') {
+        const prevTimer = timersRef.current.get(rawShape.id);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+          timersRef.current.delete(rawShape.id);
+        }
       }
 
       const safe = sanitizeOverlayShape(rawShape);
       setShapes((prev) => [...prev.filter((s) => s.id !== safe.id), safe]);
 
-      const timerId = window.setTimeout(() => {
-        removeShape(safe.id);
-      }, safe.ttl_ms);
-      timersRef.current.set(safe.id, timerId);
+      if (typeof window !== 'undefined') {
+        const timerId = window.setTimeout(() => {
+          removeShape(safe.id);
+        }, safe.ttl_ms);
+        timersRef.current.set(safe.id, timerId);
+      }
     },
     [removeShape],
   );
@@ -92,6 +136,19 @@ export function OverlayApp() {
     const onResize = () =>
       setViewport({ w: window.innerWidth, h: window.innerHeight });
     window.addEventListener('resize', onResize);
+
+    void invoke<AppSettings>('get_app_settings')
+      .then((settings) => {
+        setAccentPreset(settings.appearance.accent_preset);
+      })
+      .catch(() => {});
+
+    const settingsUnlisten = listen<AppSettings>(
+      'airnxy://settings-updated',
+      ({ payload }) => {
+        setAccentPreset(payload.appearance.accent_preset);
+      },
+    );
 
     const handleOverlayEvent = (payload: OverlayEvent) => {
       if (payload.action === 'clear') {
@@ -138,13 +195,16 @@ export function OverlayApp() {
     const visionUnlisten = listen<VisionCalloutPayload>(
       'airnxy://vision-callout',
       ({ payload }) => {
+        const accentHex =
+          ACCENT_PRESETS[accentPresetRef.current]?.hex ??
+          ACCENT_PRESETS.cyan.hex;
         addShape({
           kind: 'arrow_note',
           id: `vision-${crypto.randomUUID()}`,
           norm_x: payload.norm_x,
           norm_y: payload.norm_y,
           text: `${payload.label} — ${payload.active_app}`,
-          color: '#22d3ee',
+          color: accentHex,
           bg_color: 'rgba(9, 13, 22, 0.92)',
           ttl_ms: 12000,
         });
@@ -154,6 +214,7 @@ export function OverlayApp() {
     return () => {
       window.removeEventListener('resize', onResize);
       clearAllTimers();
+      void settingsUnlisten.then((fn) => fn());
       void overlayUnlisten.then((fn) => fn());
       void legacyOverlayUnlisten.then((fn) => fn());
       void agentUnlisten.then((fn) => fn());
@@ -162,9 +223,15 @@ export function OverlayApp() {
     };
   }, [addShape, clearAllTimers, removeShape]);
 
+  const activeAccentHex =
+    ACCENT_PRESETS[accentPreset]?.hex ?? ACCENT_PRESETS.cyan.hex;
+
   return (
     <div className="pointer-events-none fixed inset-0 bg-transparent select-none">
-      {shapes.map((shape) => {
+      {shapes.map((rawShape) => {
+        const color = resolveOverlayAccentColor(rawShape.color, accentPreset);
+        const shape = { ...rawShape, color };
+
         if (shape.kind === 'arrow_note') {
           return (
             <ArrowCallout
@@ -232,6 +299,7 @@ export function OverlayApp() {
           y={ghostCursor.y}
           normX={ghostCursor.norm_x}
           normY={ghostCursor.norm_y}
+          accentColor={activeAccentHex}
         />
       )}
     </div>

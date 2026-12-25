@@ -17,15 +17,14 @@
         "title": "Airnxy HUD",
         "url": "index.html",
         "width": 660,
-        "height": 540,
-        "minWidth": 620,
-        "minHeight": 180,
+        "height": 88,
+        "minWidth": 520,
+        "minHeight": 72,
         "resizable": true,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
-        "shadow": false,
-        "center": true
+        "shadow": false
       },
       {
         "label": "overlay",
@@ -40,6 +39,22 @@
         "skipTaskbar": true,
         "shadow": false,
         "focus": false
+      },
+      {
+        "label": "workspace",
+        "title": "Airnxy Workspace",
+        "url": "workspace.html",
+        "width": 1060,
+        "height": 720,
+        "minWidth": 920,
+        "minHeight": 620,
+        "visible": false,
+        "resizable": true,
+        "decorations": true,
+        "transparent": false,
+        "alwaysOnTop": false,
+        "backgroundColor": "#0B0D10",
+        "center": true
       }
     ],
     "security": {

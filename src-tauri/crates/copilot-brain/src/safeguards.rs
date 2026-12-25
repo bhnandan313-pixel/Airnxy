@@ -75,10 +75,19 @@ const HIGH_RISK_WORDS: &[&str] = &[
     "submit",
     "publish",
     "send",
+    "reply",
+    "post",
     "confirm",
     "approve",
     "revoke",
     "terminate",
+];
+
+const HIGH_RISK_PHRASES: &[&str] = &[
+    "delete permanently",
+    "empty trash",
+    "send email",
+    "send message",
 ];
 
 const SENSITIVE_FIELD_WORDS: &[&str] = &[
@@ -220,6 +229,46 @@ pub fn evaluate_action(
     active_window_title: Option<&str>,
     target_coords: Option<(f32, f32)>,
 ) -> SafeguardDecision {
+    evaluate_action_with_options(
+        action,
+        is_act_mode,
+        allowed_domains,
+        active_window_title,
+        target_coords,
+        true,
+    )
+}
+
+pub fn evaluate_action_with_options(
+    action: &ToolAction,
+    is_act_mode: bool,
+    allowed_domains: &[String],
+    active_window_title: Option<&str>,
+    target_coords: Option<(f32, f32)>,
+    require_high_stakes_confirmation: bool,
+) -> SafeguardDecision {
+    let decision = evaluate_action_inner(
+        action,
+        is_act_mode,
+        allowed_domains,
+        active_window_title,
+        target_coords,
+    );
+    match decision {
+        SafeguardDecision::RequireApproval(_) if !require_high_stakes_confirmation => {
+            SafeguardDecision::Allow
+        }
+        other => other,
+    }
+}
+
+fn evaluate_action_inner(
+    action: &ToolAction,
+    is_act_mode: bool,
+    allowed_domains: &[String],
+    active_window_title: Option<&str>,
+    target_coords: Option<(f32, f32)>,
+) -> SafeguardDecision {
     if !is_act_mode && is_mutative_action(action) {
         return SafeguardDecision::Block(
             "Blocked: Guide Mode is strictly non-destructive and cannot click, type, or mutate the browser."
@@ -286,10 +335,10 @@ pub fn evaluate_action(
             norm_y,
             label,
         } => {
-            if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
+            if let Some(hit) = match_high_stakes_label(label) {
                 return require(
                     format!("Click '{label}'"),
-                    format!("Action label contains sensitive action word '{word}'"),
+                    format!("Action label matches high-stakes trigger '{hit}'"),
                     RiskLevel::High,
                     Some((*norm_x, *norm_y)),
                 );
@@ -297,13 +346,13 @@ pub fn evaluate_action(
             SafeguardDecision::Allow
         }
         ToolAction::ClickUiElement { label, runtime_id } => {
-            if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
+            if let Some(hit) = match_high_stakes_label(label) {
                 return require(
                     format!(
                         "Invoke UI element '{}'",
                         if label.is_empty() { runtime_id } else { label }
                     ),
-                    format!("UI target contains sensitive action word '{word}'"),
+                    format!("UI target matches high-stakes trigger '{hit}'"),
                     RiskLevel::High,
                     target_coords,
                 );
@@ -366,13 +415,13 @@ pub fn evaluate_action(
             if let Err(reason) = rejects_cli_flag_smuggling(ref_id) {
                 return SafeguardDecision::Block(reason);
             }
-            if let Some(word) = match_word_boundary(label, HIGH_RISK_WORDS) {
+            if let Some(hit) = match_high_stakes_label(label) {
                 return require(
                     format!(
                         "Click browser element '{}' ({ref_id})",
                         if label.is_empty() { ref_id } else { label }
                     ),
-                    format!("Browser button contains sensitive action word '{word}'"),
+                    format!("Browser button matches high-stakes trigger '{hit}'"),
                     RiskLevel::High,
                     target_coords,
                 );
@@ -412,6 +461,16 @@ pub fn evaluate_action(
             if let Err(reason) = rejects_cli_flag_smuggling(key) {
                 return SafeguardDecision::Block(reason);
             }
+            let parts: Vec<String> = key.split('+').map(str::to_string).collect();
+            let normalized = normalize_hotkey_set(&parts);
+            if is_dangerous_hotkey(&normalized) {
+                return require(
+                    format!("Press browser key {key}"),
+                    "Shortcut can close, delete, or submit/send data".to_string(),
+                    RiskLevel::High,
+                    target_coords,
+                );
+            }
             SafeguardDecision::Allow
         }
         _ => SafeguardDecision::Allow,
@@ -442,6 +501,14 @@ fn require(
         norm_x: coords.map(|(x, _)| x),
         norm_y: coords.map(|(_, y)| y),
     })
+}
+
+pub fn match_high_stakes_label(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if let Some(&phrase) = HIGH_RISK_PHRASES.iter().find(|&&p| lower.contains(p)) {
+        return Some(phrase);
+    }
+    match_word_boundary(text, HIGH_RISK_WORDS)
 }
 
 /// Tokenizes on non-alphanumeric boundaries so 'wireless' won't match 'wire'
@@ -482,13 +549,209 @@ fn is_dangerous_hotkey(set: &BTreeSet<String>) -> bool {
         || (has("ctrl") && has("alt") && has("delete"))
 }
 
-fn contains_shell_danger(text: &str) -> bool {
+pub fn contains_shell_danger(text: &str) -> bool {
+    contains_shell_danger_inner(text, 0)
+}
+
+fn contains_shell_danger_inner(text: &str, depth: usize) -> bool {
+    if depth > 6 {
+        return true;
+    }
+
     let lower = text.to_ascii_lowercase();
-    lower.contains("rm -rf")
+    if lower.contains("rm -rf")
+        || lower.contains("rm -r")
+        || lower.contains("rm -f")
         || lower.contains("format c:")
-        || lower.contains("del /f /s /q")
-        || lower.contains("remove-item -recurse -force")
+        || lower.contains("del /f")
+        || lower.contains("del /s")
+        || lower.contains("del /q")
+        || lower.contains("remove-item")
         || lower.contains("shutdown /s")
+        || lower.contains("shutdown -")
+    {
+        return true;
+    }
+
+    for segment in split_unquoted_segments(text) {
+        let args = split_shell_args(&segment);
+        if args.is_empty() {
+            continue;
+        }
+
+        let mut idx = 0usize;
+        while idx < args.len() {
+            let base = command_basename(&args[idx]);
+            if matches!(base.as_str(), "sudo" | "env") {
+                idx += 1;
+                if base == "env" {
+                    while idx < args.len() && args[idx].contains('=') && !args[idx].starts_with('-')
+                    {
+                        idx += 1;
+                    }
+                }
+                continue;
+            }
+            break;
+        }
+
+        let Some(cmd_raw) = args.get(idx) else {
+            continue;
+        };
+        let cmd = command_basename(cmd_raw);
+        let rest = &args[idx + 1..];
+
+        // Unwrap nested shell wrappers such as `cmd /c ...`, `powershell -c "..."`,
+        // `pwsh -Command "..."`, `bash -c "..."`, `sh -c "..."`.
+        if let Some(nested_payload) = extract_shell_wrapper_payload(&cmd, rest) {
+            if contains_shell_danger_inner(&nested_payload, depth + 1) {
+                return true;
+            }
+        }
+
+        let has_arg = !rest.is_empty();
+        if has_arg
+            && matches!(
+                cmd.as_str(),
+                "rm" | "rmdir" | "unlink" | "remove-item" | "del" | "erase" | "format" | "shutdown"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn command_basename(token: &str) -> String {
+    let trimmed = token.trim_matches(|c| c == '"' || c == '\'');
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base)
+        .to_string()
+}
+
+fn extract_shell_wrapper_payload(cmd: &str, rest: &[String]) -> Option<String> {
+    match cmd {
+        "cmd" => {
+            let pos = rest
+                .iter()
+                .position(|a| matches!(a.to_ascii_lowercase().as_str(), "/c" | "/k"))?;
+            let tail = &rest[pos + 1..];
+            (!tail.is_empty()).then(|| tail.join(" "))
+        }
+        "powershell" | "pwsh" => {
+            let pos = rest.iter().position(|a| {
+                matches!(
+                    a.to_ascii_lowercase().as_str(),
+                    "-c" | "-command" | "/c" | "/command"
+                )
+            })?;
+            let tail = &rest[pos + 1..];
+            (!tail.is_empty()).then(|| tail.join(" "))
+        }
+        "bash" | "sh" | "zsh" | "dash" => {
+            let pos = rest.iter().position(|a| {
+                let lower = a.to_ascii_lowercase();
+                lower == "-c"
+                    || lower == "--command"
+                    || (lower.starts_with('-') && !lower.starts_with("--") && lower.contains('c'))
+            })?;
+            let tail = &rest[pos + 1..];
+            (!tail.is_empty()).then(|| tail.join(" "))
+        }
+        _ => None,
+    }
+}
+
+fn split_unquoted_segments(input: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    cur.push(ch);
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if ch == q {
+                    quote = None;
+                    cur.push(ch);
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    cur.push(ch);
+                } else if matches!(ch, '\n' | '\r' | ';' | '|' | '&') {
+                    if !cur.trim().is_empty() {
+                        segments.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn split_shell_args(segment: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = segment.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        cur.push(next);
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    has_token = true;
+                } else if ch.is_whitespace() {
+                    if has_token {
+                        args.push(std::mem::take(&mut cur));
+                        has_token = false;
+                    }
+                } else {
+                    cur.push(ch);
+                    has_token = true;
+                }
+            }
+        }
+    }
+    if has_token {
+        args.push(cur);
+    }
+    args
 }
 
 pub struct ApprovalBroker {
@@ -536,7 +799,10 @@ impl ApprovalBroker {
 
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_action, normalize_hotkey_set, validate_url_policy, SafeguardDecision};
+    use super::{
+        evaluate_action, evaluate_action_with_options, normalize_hotkey_set, validate_url_policy,
+        SafeguardDecision,
+    };
     use crate::tools::ToolAction;
 
     #[test]
@@ -657,5 +923,101 @@ mod tests {
             }
             other => panic!("Expected approval requirement, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn gates_file_deletion_sending_messages_and_terminal_rm_and_honors_toggle() {
+        let destructive_commands = [
+            "rm important.txt",
+            "rm -rf ./dist",
+            "/bin/rm secret.txt",
+            "/usr/bin/unlink secret.key",
+            "C:\\Windows\\System32\\cmd.exe /c del secret.txt",
+            "cmd /c del secret.txt",
+            "powershell -c \"rm secret.txt\"",
+            "pwsh -Command \"del secret.txt\"",
+            "bash -c \"rm secret.txt\"",
+            "sh -c '/bin/rm -f secret.txt'",
+            "rmdir /s /q build",
+            "unlink secret.key",
+            "del old_backup.zip",
+            "erase credentials.txt",
+            "Remove-Item C:\\temp\\test.txt",
+        ];
+        for cmd in destructive_commands {
+            let typed = ToolAction::TypeText {
+                text: cmd.to_string(),
+            };
+            assert!(
+                matches!(
+                    evaluate_action(&typed, true, &[], None, None),
+                    SafeguardDecision::RequireApproval(_)
+                ),
+                "expected approval gate for `{cmd}`"
+            );
+        }
+
+        // Benign wrapper and text invocations should remain allowed
+        for benign in [
+            "Please format the model summary nicely",
+            "powershell -c \"Get-Date\"",
+            "bash -c \"echo hello\"",
+        ] {
+            let typed = ToolAction::TypeText {
+                text: benign.to_string(),
+            };
+            assert!(
+                matches!(
+                    evaluate_action(&typed, true, &[], None, None),
+                    SafeguardDecision::Allow
+                ),
+                "expected benign text `{benign}` to be allowed"
+            );
+        }
+
+        // High-stakes UI labels for deletion & messaging
+        for label in [
+            "Delete Permanently",
+            "Empty Trash",
+            "Remove",
+            "Send Email",
+            "Send Message",
+            "Reply",
+            "Post",
+            "Publish",
+            "Submit",
+        ] {
+            let btn = ToolAction::ClickUiElement {
+                runtime_id: "1.2.3".into(),
+                label: label.into(),
+            };
+            assert!(
+                matches!(
+                    evaluate_action(&btn, true, &[], None, None),
+                    SafeguardDecision::RequireApproval(_)
+                ),
+                "expected approval gate for UI label `{label}`"
+            );
+        }
+
+        // Ctrl+Enter in browser or OS is gated
+        let browser_ctrl_enter = ToolAction::BrowserPress {
+            key: "Control+Enter".into(),
+        };
+        assert!(matches!(
+            evaluate_action(&browser_ctrl_enter, true, &[], None, None),
+            SafeguardDecision::RequireApproval(_)
+        ));
+
+        // When require_high_stakes_confirmation == false, high-stakes approval is bypassed,
+        // while Guide mode hard-blocking still holds.
+        assert!(matches!(
+            evaluate_action_with_options(&browser_ctrl_enter, true, &[], None, None, false),
+            SafeguardDecision::Allow
+        ));
+        assert!(matches!(
+            evaluate_action_with_options(&browser_ctrl_enter, false, &[], None, None, false),
+            SafeguardDecision::Block(_)
+        ));
     }
 }

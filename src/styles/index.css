@@ -1,5 +1,15 @@
 @import "tailwindcss";
 
+:root {
+  --ob-bg: #0B0D10;
+  --ob-card: #12151B;
+  --ob-card-hover: #171B23;
+  --ob-border: #1F242E;
+  --ob-text: #F1F5F9;
+  --ob-muted: #94A3B8;
+  --ob-accent: #22d3ee;
+}
+
 html,
 body,
 #root {
@@ -10,6 +20,55 @@ body,
   background: transparent !important;
   overflow: hidden;
   font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+}
+
+/* OpenBot dark workspace window overrides (applied via workspace.html / WorkspaceApp) */
+html.workspace-body,
+body.workspace-body,
+body.workspace-body #root,
+.openbot-workspace {
+  background: var(--ob-bg) !important;
+  color: var(--ob-text);
+  overflow: hidden;
+}
+
+.openbot-card {
+  background: var(--ob-card);
+  border: 1px solid var(--ob-border);
+  border-radius: 12px;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.openbot-card:hover {
+  border-color: #2B3240;
+}
+
+.openbot-input {
+  background: #0E1117;
+  border: 1px solid var(--ob-border);
+  color: var(--ob-text);
+  border-radius: 8px;
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+.openbot-input:focus {
+  outline: none;
+  border-color: var(--ob-accent);
+  box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.25);
+}
+
+.openbot-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.openbot-scroll::-webkit-scrollbar-thumb {
+  background: #272E3B;
+  border-radius: 999px;
+}
+
+.openbot-scroll::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 @keyframes skydive-draw {
@@ -44,6 +103,18 @@ body,
   }
 }
 
+@keyframes waveform-idle-breathe {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scaleY(0.85);
+    opacity: 1;
+  }
+}
+
 .animate-skydive-draw {
   stroke-dasharray: 1;
   stroke-dashoffset: 1;
@@ -58,6 +129,15 @@ body,
 
 .animate-skydive-pop {
   animation: skydive-pop 0.22s ease-out forwards;
+}
+
+.waveform-bar {
+  transform-origin: center bottom;
+  transition: height 75ms ease-out, opacity 120ms ease-out;
+}
+
+.waveform-bar-idle {
+  animation: waveform-idle-breathe 1.4s ease-in-out infinite;
 }
 
 .skydive-glass {

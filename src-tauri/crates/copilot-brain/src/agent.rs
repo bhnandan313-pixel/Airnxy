@@ -1,24 +1,73 @@
 use crate::browser_mcp::{extract_pending_confirmation, BrowserMcpClient};
 use crate::safeguards::{
-    evaluate_action, is_mutative_action, ApprovalBroker, ApprovalDecision, ApprovalRequest,
-    RiskLevel, SafeguardDecision,
+    evaluate_action_with_options, is_mutative_action, ApprovalBroker, ApprovalDecision,
+    ApprovalRequest, RiskLevel, SafeguardDecision,
 };
 use crate::tools::{parse_tool_call, tool_definitions, ToolAction};
-use llm_providers::{ChatRequest, ProviderRegistry};
+use llm_providers::{ChatRequest, ChatResponse, ProviderKind, ProviderRegistry};
 use os_engine::{
-    active_browser_document_bounds, inspect_active_window, invoke_by_runtime_id,
-    project_css_box_to_norm, screen_to_norm, set_value_by_runtime_id, Actuator, KillSwitch,
-    MonitorGeometry, MouseSpeed, ScreenCapturer, UiSnapshot,
+    active_browser_document_bounds, encode_thumbnail_data_url, encode_thumbnail_jpeg,
+    inspect_active_window, invoke_by_runtime_id, project_css_box_to_norm, screen_to_norm,
+    set_value_by_runtime_id, Actuator, ActuatorError, KillSwitch, MonitorGeometry, MouseSpeed,
+    PauseReason, ScreenCapturer, UiSnapshot, DEFAULT_THUMBNAIL_MAX_DIM,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 use uuid::Uuid;
 use vision_router::{norm_to_screen_px, VisionRouter};
 
 const MAX_AGENT_STEPS: usize = 14;
+
+fn default_true() -> bool {
+    true
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionStepRecord {
+    pub step_index: usize,
+    pub tool_name: String,
+    pub summary: String,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub latency_ms: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_data_url: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRunOptions {
+    #[serde(default)]
+    pub custom_system_instructions: String,
+    #[serde(default = "default_true")]
+    pub require_high_stakes_confirmation: bool,
+    #[serde(default = "default_true")]
+    pub double_esc_kill_switch: bool,
+    #[serde(default = "default_true")]
+    pub pause_on_user_input: bool,
+}
+
+impl Default for AgentRunOptions {
+    fn default() -> Self {
+        Self {
+            custom_system_instructions: String::new(),
+            require_high_stakes_confirmation: true,
+            double_esc_kill_switch: true,
+            pause_on_user_input: true,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,6 +147,10 @@ pub enum AgentEvent {
     Status {
         stage: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider: Option<ProviderKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
     },
     AssistantMessage {
         text: String,
@@ -121,6 +174,22 @@ pub enum AgentEvent {
         target_app: String,
         latency_ms: u64,
         active_ref_count: usize,
+    },
+    Paused {
+        reason: PauseReason,
+        message: String,
+    },
+    Resumed,
+    ProviderFailover {
+        from_provider: ProviderKind,
+        to_provider: ProviderKind,
+        model_used: String,
+        reason: String,
+        #[serde(default)]
+        latency_ms: u64,
+    },
+    StepCompleted {
+        step: ActionStepRecord,
     },
     Aborted {
         reason: String,
@@ -234,18 +303,52 @@ impl AgentEngine {
         FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
         FO: Fn(OverlayEvent) + Send + Sync + Clone + 'static,
     {
+        self.run_prompt_with_options(
+            prompt,
+            mode,
+            mouse_speed,
+            AgentRunOptions::default(),
+            emit_event,
+            emit_overlay,
+        )
+        .await;
+    }
+
+    pub async fn run_prompt_with_options<FE, FO>(
+        &self,
+        prompt: String,
+        mode: AgentMode,
+        mouse_speed: MouseSpeed,
+        options: AgentRunOptions,
+        emit_event: FE,
+        emit_overlay: FO,
+    ) where
+        FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
+        FO: Fn(OverlayEvent) + Send + Sync + Clone + 'static,
+    {
         if let Err(err) = self.killswitch.ensure_healthy() {
             emit_event(AgentEvent::Error { message: err });
             emit_event(AgentEvent::Done);
             return;
         }
 
+        self.killswitch
+            .set_double_esc_enabled(options.double_esc_kill_switch);
+        self.killswitch
+            .set_pause_on_user_input(options.pause_on_user_input);
         self.actuator.set_speed(mouse_speed);
         self.killswitch.reset();
         self.killswitch.set_agent_running(true);
 
         let result = self
-            .run_loop(prompt, mode, emit_event.clone(), emit_overlay.clone())
+            .run_loop(
+                prompt,
+                mode,
+                mouse_speed,
+                options,
+                emit_event.clone(),
+                emit_overlay.clone(),
+            )
             .await;
 
         self.killswitch.set_agent_running(false);
@@ -264,10 +367,94 @@ impl AgentEngine {
         emit_event(AgentEvent::Done);
     }
 
+    fn initial_active_provider(&self) -> (Option<ProviderKind>, Option<String>) {
+        let Ok(snap) = self.providers.snapshot() else {
+            return (None, None);
+        };
+        if let Some(primary) = snap
+            .providers
+            .into_iter()
+            .find(|p| p.enabled && p.connected)
+        {
+            return (Some(primary.id), Some(primary.selected_model));
+        }
+        (None, None)
+    }
+
+    async fn wait_while_paused<FE>(
+        &self,
+        active_provider: Option<ProviderKind>,
+        active_model: &Option<String>,
+        emit_event: &FE,
+    ) -> bool
+    where
+        FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
+    {
+        if !self.killswitch.is_paused() {
+            return !self.killswitch.is_aborted();
+        }
+        let reason = self
+            .killswitch
+            .pause_reason()
+            .unwrap_or(PauseReason::ManualPause);
+        let msg = reason.description().to_string();
+        emit_event(AgentEvent::Paused {
+            reason,
+            message: msg.clone(),
+        });
+        emit_event(AgentEvent::Status {
+            stage: "paused".to_string(),
+            message: msg,
+            provider: active_provider,
+            model: active_model.clone(),
+        });
+
+        loop {
+            if self.killswitch.is_aborted() {
+                return false;
+            }
+            if !self.killswitch.is_paused() {
+                emit_event(AgentEvent::Resumed);
+                return true;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn sleep_with_pause_and_abort<FE>(
+        &self,
+        duration: Duration,
+        active_provider: Option<ProviderKind>,
+        active_model: &Option<String>,
+        emit_event: &FE,
+    ) -> bool
+    where
+        FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
+    {
+        let mut remaining = duration;
+        while !remaining.is_zero() {
+            if self.killswitch.is_aborted() {
+                return false;
+            }
+            if !self
+                .wait_while_paused(active_provider, active_model, emit_event)
+                .await
+            {
+                return false;
+            }
+            let slice = remaining.min(Duration::from_millis(30));
+            sleep(slice).await;
+            remaining = remaining.saturating_sub(slice);
+        }
+        !self.killswitch.is_aborted()
+    }
+
     async fn run_loop<FE, FO>(
         &self,
         prompt: String,
         mode: AgentMode,
+        mouse_speed: MouseSpeed,
+        options: AgentRunOptions,
         emit_event: FE,
         emit_overlay: FO,
     ) -> Result<(), String>
@@ -275,18 +462,54 @@ impl AgentEngine {
         FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
         FO: Fn(OverlayEvent) + Send + Sync + Clone + 'static,
     {
+        let (mut active_provider, mut active_model) = self.initial_active_provider();
+
         emit_event(AgentEvent::Status {
             stage: "perceiving".to_string(),
             message: "Reading active window context...".to_string(),
+            provider: active_provider,
+            model: active_model.clone(),
         });
 
-        let geom = tokio::task::spawn_blocking(|| {
-            ScreenCapturer::default()
-                .primary_geometry()
-                .unwrap_or_default()
+        let initial_capture = tokio::task::spawn_blocking(|| {
+            let capturer = ScreenCapturer::default();
+            match capturer.capture_primary() {
+                Ok(cap) => {
+                    let downscaled_ok =
+                        encode_thumbnail_jpeg(&cap.jpeg_bytes, DEFAULT_THUMBNAIL_MAX_DIM).is_ok();
+                    let thumb_url = if downscaled_ok {
+                        encode_thumbnail_data_url(&cap.jpeg_bytes, DEFAULT_THUMBNAIL_MAX_DIM).ok()
+                    } else {
+                        None
+                    };
+                    (
+                        cap.geometry,
+                        Some((cap.scaled_width, cap.scaled_height)),
+                        thumb_url,
+                    )
+                }
+                Err(_) => (capturer.primary_geometry().unwrap_or_default(), None, None),
+            }
         })
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|_| (MonitorGeometry::default(), None, None));
+
+        let geom = initial_capture.0;
+        let initial_screen_summary = initial_capture
+            .1
+            .map(|(w, h)| {
+                format!(
+                    "Initial screen capture (t=0): {w}x{h} downscaled JPEG (monitor {}x{} at ({}, {}))",
+                    geom.width, geom.height, geom.origin_x, geom.origin_y
+                )
+            })
+            .unwrap_or_else(|| {
+                format!(
+                    "Primary monitor geometry: {}x{} at ({}, {})",
+                    geom.width, geom.height, geom.origin_x, geom.origin_y
+                )
+            });
+        let initial_thumb_url = initial_capture.2;
 
         let started_perceive = Instant::now();
         let mut latest_ui: Option<UiSnapshot> =
@@ -312,27 +535,35 @@ impl AgentEngine {
         let wants_browser = prompt_mentions_browser(&prompt)
             || latest_ui.as_ref().is_some_and(|u| u.is_browser_window);
 
-        if wants_browser && self.browser.is_cdp_live() {
-            if let Ok(snap) = self.browser.snapshot(true, &self.killswitch).await {
-                tracker.used_browser = true;
-                let ref_count = self.browser.active_ref_count();
-                emit_event(AgentEvent::RouteChanged {
-                    mode: PerceptionMode::Browser,
-                    target_app: latest_ui
-                        .as_ref()
-                        .map(|u| u.window_title.clone())
-                        .unwrap_or_else(|| "Browser".to_string()),
-                    latency_ms: started_perceive.elapsed().as_millis() as u64,
-                    active_ref_count: ref_count,
-                });
-                browser_context = format!(
-                    "\nActive browser snapshot (agent-browser refs):\n{}",
-                    truncate_chars(&snap, 5000)
-                );
+        if self.browser.is_cdp_live() {
+            if let Ok(tabs_list) = self.browser.tabs("list", None, &self.killswitch).await {
+                browser_context.push_str(&format!(
+                    "\nOpen browser tabs (CDP t=0):\n{}",
+                    truncate_chars(&tabs_list, 2000)
+                ));
+            }
+            if wants_browser {
+                if let Ok(snap) = self.browser.snapshot(true, &self.killswitch).await {
+                    tracker.used_browser = true;
+                    let ref_count = self.browser.active_ref_count();
+                    emit_event(AgentEvent::RouteChanged {
+                        mode: PerceptionMode::Browser,
+                        target_app: latest_ui
+                            .as_ref()
+                            .map(|u| u.window_title.clone())
+                            .unwrap_or_else(|| "Browser".to_string()),
+                        latency_ms: started_perceive.elapsed().as_millis() as u64,
+                        active_ref_count: ref_count,
+                    });
+                    browser_context.push_str(&format!(
+                        "\nActive browser snapshot (agent-browser refs):\n{}",
+                        truncate_chars(&snap, 5000)
+                    ));
+                }
             }
         }
 
-        if browser_context.is_empty() {
+        if !tracker.used_browser {
             let elem_count = latest_ui.as_ref().map(|u| u.elements.len()).unwrap_or(0);
             let initial_mode = if elem_count >= 3 {
                 PerceptionMode::Copilot
@@ -370,7 +601,8 @@ impl AgentEngine {
                 "Active window UIA unavailable; use locate_on_screen or browser tools.".to_string()
             });
 
-        let system_prompt = build_system_prompt(mode);
+        let system_prompt =
+            build_system_prompt_with_instructions(mode, &options.custom_system_instructions);
         let tools = tool_definitions(mode == AgentMode::Act);
 
         let mut messages: Vec<Value> = vec![
@@ -378,19 +610,29 @@ impl AgentEngine {
             json!({
                 "role": "user",
                 "content": format!(
-                    "User goal: {prompt}\n\n{ui_summary}{browser_context}\n\n{open_windows_context}"
+                    "User goal: {prompt}\n\n{initial_screen_summary}\n{ui_summary}{browser_context}\n\n{open_windows_context}"
                 )
             }),
         ];
 
+        let mut step_counter = 0usize;
+
         for step in 1..=MAX_AGENT_STEPS {
             if self.killswitch.is_aborted() {
+                return Ok(());
+            }
+            if !self
+                .wait_while_paused(active_provider, &active_model, &emit_event)
+                .await
+            {
                 return Ok(());
             }
 
             emit_event(AgentEvent::Status {
                 stage: "thinking".to_string(),
                 message: format!("Planning step {step}..."),
+                provider: active_provider,
+                model: active_model.clone(),
             });
 
             let response = self
@@ -404,6 +646,20 @@ impl AgentEngine {
                 })
                 .await?;
 
+            if self.killswitch.is_aborted() {
+                return Ok(());
+            }
+            if !self
+                .wait_while_paused(active_provider, &active_model, &emit_event)
+                .await
+            {
+                return Ok(());
+            }
+
+            let prev_provider = active_provider;
+            if let Some(failover_evt) = build_failover_event(&response, prev_provider) {
+                emit_event(failover_evt);
+            }
             if let Some(notice) = response.fallback_notice {
                 emit_overlay(OverlayEvent::Add {
                     shape: OverlayShape::ToastBanner {
@@ -415,6 +671,8 @@ impl AgentEngine {
                     },
                 });
             }
+            active_provider = Some(response.provider_used);
+            active_model = Some(response.model_used.clone());
 
             let msg = response.message;
             if msg.tool_calls.is_empty() {
@@ -452,13 +710,36 @@ impl AgentEngine {
                 if self.killswitch.is_aborted() {
                     return Ok(());
                 }
+                if !self
+                    .wait_while_paused(active_provider, &active_model, &emit_event)
+                    .await
+                {
+                    return Ok(());
+                }
 
-                let tool_output = match parse_tool_call(&tc.function.name, &tc.function.arguments) {
+                let tool_started = Instant::now();
+                let parsed_action = parse_tool_call(&tc.function.name, &tc.function.arguments);
+                let tool_summary = parsed_action
+                    .as_ref()
+                    .map(summarize_tool_action)
+                    .unwrap_or_else(|_| tc.function.name.clone());
+
+                emit_event(AgentEvent::Status {
+                    stage: "acting".to_string(),
+                    message: tool_summary.clone(),
+                    provider: active_provider,
+                    model: active_model.clone(),
+                });
+
+                let tool_output = match parsed_action {
                     Ok(action) => {
                         self.execute_tool(
                             action,
                             mode,
                             geom,
+                            options.require_high_stakes_confirmation,
+                            active_provider,
+                            &active_model,
                             &mut latest_ui,
                             &mut tracker,
                             &emit_event,
@@ -469,7 +750,12 @@ impl AgentEngine {
                     Err(parse_err) => json!({ "ok": false, "error": parse_err }),
                 };
 
-                if tool_output.get("ok").and_then(Value::as_bool) == Some(false) {
+                if self.killswitch.is_aborted() {
+                    return Ok(());
+                }
+
+                let ok = tool_output.get("ok").and_then(Value::as_bool) == Some(true);
+                if !ok {
                     let err_summary = tool_output
                         .get("error")
                         .or_else(|| tool_output.get("message"))
@@ -481,11 +767,46 @@ impl AgentEngine {
                     tracker.last_tool_error = None;
                 }
 
+                step_counter += 1;
+                let step_thumb = if step_counter == 1 {
+                    initial_thumb_url.clone()
+                } else {
+                    capture_step_thumbnail().await
+                };
+
+                emit_event(AgentEvent::StepCompleted {
+                    step: ActionStepRecord {
+                        step_index: step_counter,
+                        tool_name: tc.function.name.clone(),
+                        summary: tool_summary,
+                        provider: active_provider.unwrap_or(ProviderKind::OllamaLocal),
+                        model: active_model
+                            .clone()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        latency_ms: tool_started.elapsed().as_millis() as u64,
+                        ok,
+                        thumbnail_data_url: step_thumb,
+                        timestamp_ms: now_epoch_ms(),
+                    },
+                });
+
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tc.id,
                     "content": truncate_chars(&tool_output.to_string(), 6500)
                 }));
+
+                if !self
+                    .sleep_with_pause_and_abort(
+                        mouse_speed.inter_action_delay(),
+                        active_provider,
+                        &active_model,
+                        &emit_event,
+                    )
+                    .await
+                {
+                    return Ok(());
+                }
             }
         }
 
@@ -502,6 +823,9 @@ impl AgentEngine {
         action: ToolAction,
         mode: AgentMode,
         geom: MonitorGeometry,
+        require_high_stakes_confirmation: bool,
+        active_provider: Option<ProviderKind>,
+        active_model: &Option<String>,
         latest_ui: &mut Option<UiSnapshot>,
         tracker: &mut RunRouteTracker,
         emit_event: &FE,
@@ -521,12 +845,13 @@ impl AgentEngine {
         let target_coords = self.resolve_action_coords(&action, geom, latest_ui).await;
         let active_title = latest_ui.as_ref().map(|u| u.window_title.as_str());
 
-        match evaluate_action(
+        match evaluate_action_with_options(
             &action,
             mode == AgentMode::Act,
             self.browser.allowed_domains(),
             active_title,
             target_coords,
+            require_high_stakes_confirmation,
         ) {
             SafeguardDecision::Allow => {}
             SafeguardDecision::Block(reason) => {
@@ -534,7 +859,13 @@ impl AgentEngine {
             }
             SafeguardDecision::RequireApproval(req) => {
                 let decision = self
-                    .request_user_approval(req, emit_event, emit_overlay)
+                    .request_user_approval(
+                        req,
+                        active_provider,
+                        active_model,
+                        emit_event,
+                        emit_overlay,
+                    )
                     .await;
                 if decision != ApprovalDecision::Approved {
                     return json!({ "ok": false, "denied": true, "message": "User denied this action." });
@@ -578,6 +909,8 @@ impl AgentEngine {
                 emit_event(AgentEvent::Status {
                     stage: "acting".to_string(),
                     message: format!("Focusing window '{query}'..."),
+                    provider: active_provider,
+                    model: active_model.clone(),
                 });
                 let query_for_task = query.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -602,6 +935,8 @@ impl AgentEngine {
                 emit_event(AgentEvent::Status {
                     stage: "acting".to_string(),
                     message: format!("Launching '{app_name}'..."),
+                    provider: active_provider,
+                    model: active_model.clone(),
                 });
                 let app_for_task = app_name.clone();
                 let res = tokio::task::spawn_blocking(move || {
@@ -634,6 +969,8 @@ impl AgentEngine {
                 emit_event(AgentEvent::Status {
                     stage: "vision".to_string(),
                     message: format!("Locating '{query}' on screen..."),
+                    provider: active_provider,
+                    model: active_model.clone(),
                 });
                 let started = Instant::now();
                 let capture =
@@ -764,17 +1101,23 @@ impl AgentEngine {
                     geom.height,
                 );
                 let res = self
-                    .run_mouse_action(geom, emit_event, move |act, emit, g| {
-                        act.click(sx, sy, enigo::Button::Left, |x, y| {
-                            let (nx, ny) = screen_to_norm(x, y, g);
-                            emit(AgentEvent::GhostCursor {
-                                x,
-                                y,
-                                norm_x: Some(nx),
-                                norm_y: Some(ny),
-                            });
-                        })
-                    })
+                    .run_actuator_with_pause(
+                        geom,
+                        active_provider,
+                        active_model,
+                        emit_event,
+                        move |act, emit, g| {
+                            act.click(sx, sy, enigo::Button::Left, |x, y| {
+                                let (nx, ny) = screen_to_norm(x, y, g);
+                                emit(AgentEvent::GhostCursor {
+                                    x,
+                                    y,
+                                    norm_x: Some(nx),
+                                    norm_y: Some(ny),
+                                });
+                            })
+                        },
+                    )
                     .await;
                 self.attach_native_observation(res, geom, latest_ui).await
             }
@@ -788,17 +1131,23 @@ impl AgentEngine {
                     geom.height,
                 );
                 let res = self
-                    .run_mouse_action(geom, emit_event, move |act, emit, g| {
-                        act.double_click(sx, sy, |x, y| {
-                            let (nx, ny) = screen_to_norm(x, y, g);
-                            emit(AgentEvent::GhostCursor {
-                                x,
-                                y,
-                                norm_x: Some(nx),
-                                norm_y: Some(ny),
-                            });
-                        })
-                    })
+                    .run_actuator_with_pause(
+                        geom,
+                        active_provider,
+                        active_model,
+                        emit_event,
+                        move |act, emit, g| {
+                            act.double_click(sx, sy, |x, y| {
+                                let (nx, ny) = screen_to_norm(x, y, g);
+                                emit(AgentEvent::GhostCursor {
+                                    x,
+                                    y,
+                                    norm_x: Some(nx),
+                                    norm_y: Some(ny),
+                                });
+                            })
+                        },
+                    )
                     .await;
                 self.attach_native_observation(res, geom, latest_ui).await
             }
@@ -812,45 +1161,59 @@ impl AgentEngine {
                     geom.height,
                 );
                 let res = self
-                    .run_mouse_action(geom, emit_event, move |act, emit, g| {
-                        act.click(sx, sy, enigo::Button::Right, |x, y| {
-                            let (nx, ny) = screen_to_norm(x, y, g);
-                            emit(AgentEvent::GhostCursor {
-                                x,
-                                y,
-                                norm_x: Some(nx),
-                                norm_y: Some(ny),
-                            });
-                        })
-                    })
+                    .run_actuator_with_pause(
+                        geom,
+                        active_provider,
+                        active_model,
+                        emit_event,
+                        move |act, emit, g| {
+                            act.click(sx, sy, enigo::Button::Right, |x, y| {
+                                let (nx, ny) = screen_to_norm(x, y, g);
+                                emit(AgentEvent::GhostCursor {
+                                    x,
+                                    y,
+                                    norm_x: Some(nx),
+                                    norm_y: Some(ny),
+                                });
+                            })
+                        },
+                    )
                     .await;
                 self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::TypeText { text } => {
-                let act = Arc::clone(&self.actuator);
-                let res = match tokio::task::spawn_blocking(move || act.type_text(&text)).await {
-                    Ok(Ok(())) => json!({ "ok": true }),
-                    Ok(Err(e)) => json!({ "ok": false, "error": e }),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                };
+                let res = self
+                    .run_actuator_with_pause(
+                        geom,
+                        active_provider,
+                        active_model,
+                        emit_event,
+                        move |act, _, _| act.type_text(&text),
+                    )
+                    .await;
                 self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::PressHotkey { keys } => {
-                let act = Arc::clone(&self.actuator);
-                let res = match tokio::task::spawn_blocking(move || act.press_hotkey(&keys)).await {
-                    Ok(Ok(())) => json!({ "ok": true }),
-                    Ok(Err(e)) => json!({ "ok": false, "error": e }),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                };
+                let res = self
+                    .run_actuator_with_pause(
+                        geom,
+                        active_provider,
+                        active_model,
+                        emit_event,
+                        move |act, _, _| act.press_hotkey(&keys),
+                    )
+                    .await;
                 self.attach_native_observation(res, geom, latest_ui).await
             }
             ToolAction::Scroll { clicks } => {
-                let act = Arc::clone(&self.actuator);
-                match tokio::task::spawn_blocking(move || act.scroll(clicks)).await {
-                    Ok(Ok(())) => json!({ "ok": true }),
-                    Ok(Err(e)) => json!({ "ok": false, "error": e }),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
-                }
+                self.run_actuator_with_pause(
+                    geom,
+                    active_provider,
+                    active_model,
+                    emit_event,
+                    move |act, _, _| act.scroll(clicks),
+                )
+                .await
             }
             ToolAction::ClickUiElement { runtime_id, .. } => {
                 let res =
@@ -881,6 +1244,8 @@ impl AgentEngine {
                 emit_event(AgentEvent::Status {
                     stage: "browser".to_string(),
                     message: format!("Opening {url}..."),
+                    provider: active_provider,
+                    model: active_model.clone(),
                 });
                 let started = Instant::now();
                 match self.browser.open_url(&url, &self.killswitch).await {
@@ -935,6 +1300,8 @@ impl AgentEngine {
                             raw,
                             target_coords,
                             next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            active_provider,
+                            active_model,
                             emit_event,
                             emit_overlay,
                         )
@@ -954,6 +1321,8 @@ impl AgentEngine {
                             raw,
                             target_coords,
                             next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            active_provider,
+                            active_model,
                             emit_event,
                             emit_overlay,
                         )
@@ -969,6 +1338,8 @@ impl AgentEngine {
                             raw,
                             None,
                             next_route_mode.unwrap_or(PerceptionMode::Browser),
+                            active_provider,
+                            active_model,
                             emit_event,
                             emit_overlay,
                         )
@@ -1003,6 +1374,8 @@ impl AgentEngine {
                         raw,
                         None,
                         next_route_mode.unwrap_or(PerceptionMode::Browser),
+                        active_provider,
+                        active_model,
                         emit_event,
                         emit_overlay,
                     )
@@ -1069,11 +1442,14 @@ impl AgentEngine {
         base
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_browser_action<FE, FO>(
         &self,
         raw_result: String,
         coords: Option<(f32, f32)>,
         route_mode: PerceptionMode,
+        active_provider: Option<ProviderKind>,
+        active_model: &Option<String>,
         emit_event: &FE,
         emit_overlay: &FO,
     ) -> Value
@@ -1093,7 +1469,7 @@ impl AgentEngine {
                 norm_y: coords.map(|(_, y)| y),
             };
             let decision = self
-                .request_user_approval(req, emit_event, emit_overlay)
+                .request_user_approval(req, active_provider, active_model, emit_event, emit_overlay)
                 .await;
             let approved = decision == ApprovalDecision::Approved;
             match self
@@ -1137,6 +1513,8 @@ impl AgentEngine {
     async fn request_user_approval<FE, FO>(
         &self,
         req: ApprovalRequest,
+        active_provider: Option<ProviderKind>,
+        active_model: &Option<String>,
         emit_event: &FE,
         emit_overlay: &FO,
     ) -> ApprovalDecision
@@ -1164,6 +1542,8 @@ impl AgentEngine {
         emit_event(AgentEvent::Status {
             stage: "awaiting_approval".to_string(),
             message: format!("Approval needed: {}", req.action_summary),
+            provider: active_provider,
+            model: active_model.clone(),
         });
         emit_event(AgentEvent::ApprovalRequired {
             request_id: req.request_id.clone(),
@@ -1220,21 +1600,40 @@ impl AgentEngine {
         }
     }
 
-    async fn run_mouse_action<FE, F>(
+    async fn run_actuator_with_pause<FE, F>(
         &self,
         geom: MonitorGeometry,
+        active_provider: Option<ProviderKind>,
+        active_model: &Option<String>,
         emit_event: &FE,
         work: F,
     ) -> Value
     where
         FE: Fn(AgentEvent) + Send + Sync + Clone + 'static,
-        F: FnOnce(&Actuator, &FE, MonitorGeometry) -> Result<(), String> + Send + 'static,
+        F: FnOnce(&Actuator, &FE, MonitorGeometry) -> Result<(), ActuatorError> + Send + 'static,
     {
         let act = Arc::clone(&self.actuator);
         let emit = emit_event.clone();
         match tokio::task::spawn_blocking(move || work(&act, &emit, geom)).await {
             Ok(Ok(())) => json!({ "ok": true }),
-            Ok(Err(e)) => json!({ "ok": false, "error": e }),
+            Ok(Err(ActuatorError::Paused(_))) => {
+                if self
+                    .wait_while_paused(active_provider, active_model, emit_event)
+                    .await
+                {
+                    json!({
+                        "ok": true,
+                        "resumed_after_pause": true,
+                        "note": "Action paused on user input and resumed cleanly; verify current state."
+                    })
+                } else {
+                    json!({ "ok": false, "aborted": true })
+                }
+            }
+            Ok(Err(ActuatorError::Aborted(e))) => {
+                json!({ "ok": false, "aborted": true, "error": e })
+            }
+            Ok(Err(ActuatorError::Failed(e))) => json!({ "ok": false, "error": e }),
             Err(e) => json!({ "ok": false, "error": e.to_string() }),
         }
     }
@@ -1349,6 +1748,153 @@ const SMART_MULTI_STEP_PLANNING_RULES: &str = "SMART MULTI-STEP PLANNING RULES (
    - Step 2: Read the fresh post-action snapshot.\n\
    - Step 3: Execute the follow-up actions (search, fill, click) until the entire user goal is verified complete.";
 
+fn build_failover_event(
+    response: &ChatResponse,
+    prev_provider: Option<ProviderKind>,
+) -> Option<AgentEvent> {
+    if let Some(notice) = &response.failover_notice {
+        let latency_ms = if notice.latency_ms > 0 {
+            notice.latency_ms
+        } else {
+            response.latency_ms
+        };
+        return Some(AgentEvent::ProviderFailover {
+            from_provider: notice.from_provider,
+            to_provider: notice.to_provider,
+            model_used: notice.model_used.clone(),
+            reason: notice.reason.clone(),
+            latency_ms,
+        });
+    }
+    if let Some(reason) = &response.fallback_notice {
+        if let Some(prev) = prev_provider.filter(|&p| p != response.provider_used) {
+            return Some(AgentEvent::ProviderFailover {
+                from_provider: prev,
+                to_provider: response.provider_used,
+                model_used: response.model_used.clone(),
+                reason: reason.clone(),
+                latency_ms: response.latency_ms,
+            });
+        }
+    }
+    None
+}
+
+async fn capture_step_thumbnail() -> Option<String> {
+    tokio::task::spawn_blocking(|| {
+        let cap = ScreenCapturer::default().capture_primary().ok()?;
+        encode_thumbnail_data_url(&cap.jpeg_bytes, DEFAULT_THUMBNAIL_MAX_DIM).ok()
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn summarize_tool_action(action: &ToolAction) -> String {
+    match action {
+        ToolAction::InspectUiTree => "Inspect active window UI tree".to_string(),
+        ToolAction::ListOpenWindows => "List open desktop windows".to_string(),
+        ToolAction::FocusWindow { query, .. } => format!("Focus window '{query}'"),
+        ToolAction::LaunchApp { app_name } => format!("Launch app '{app_name}'"),
+        ToolAction::LocateOnScreen { query, .. } => format!("Locate '{query}' on screen"),
+        ToolAction::Click {
+            label,
+            norm_x,
+            norm_y,
+        } => {
+            if label.is_empty() {
+                format!("Click ({norm_x:.0}, {norm_y:.0})")
+            } else {
+                format!("Click '{label}'")
+            }
+        }
+        ToolAction::DoubleClick {
+            label,
+            norm_x,
+            norm_y,
+        } => {
+            if label.is_empty() {
+                format!("Double-click ({norm_x:.0}, {norm_y:.0})")
+            } else {
+                format!("Double-click '{label}'")
+            }
+        }
+        ToolAction::RightClick {
+            label,
+            norm_x,
+            norm_y,
+        } => {
+            if label.is_empty() {
+                format!("Right-click ({norm_x:.0}, {norm_y:.0})")
+            } else {
+                format!("Right-click '{label}'")
+            }
+        }
+        ToolAction::TypeText { text } => format!("Type '{}'", truncate_chars(text, 32)),
+        ToolAction::PressHotkey { keys } => format!("Press {}", keys.join("+")),
+        ToolAction::Scroll { clicks } => format!("Scroll ({clicks})"),
+        ToolAction::ClickUiElement { label, runtime_id } => {
+            if label.is_empty() {
+                format!("Invoke UI element {runtime_id}")
+            } else {
+                format!("Invoke '{label}'")
+            }
+        }
+        ToolAction::SetUiText {
+            label, runtime_id, ..
+        } => {
+            if label.is_empty() {
+                format!("Set text on {runtime_id}")
+            } else {
+                format!("Set text in '{label}'")
+            }
+        }
+        ToolAction::ShowArrowNote { text, .. } => format!("Arrow note: {text}"),
+        ToolAction::ShowCircleHighlight { label, .. } => {
+            format!("Highlight '{}'", label.as_deref().unwrap_or("target"))
+        }
+        ToolAction::ShowToast { text, .. } => format!("Toast: {text}"),
+        ToolAction::ClearOverlays => "Clear overlays".to_string(),
+        ToolAction::BrowserOpen { url } => format!("Open {url}"),
+        ToolAction::BrowserSnapshot { .. } => "Read browser snapshot".to_string(),
+        ToolAction::BrowserClick { ref_id, label } => {
+            if label.is_empty() {
+                format!("Browser click @{ref_id}")
+            } else {
+                format!("Browser click '{label}'")
+            }
+        }
+        ToolAction::BrowserFill { ref_id, label, .. } => {
+            if label.is_empty() {
+                format!("Browser fill @{ref_id}")
+            } else {
+                format!("Browser fill '{label}'")
+            }
+        }
+        ToolAction::BrowserPress { key } => format!("Browser press {key}"),
+        ToolAction::BrowserScroll { direction, .. } => format!("Browser scroll {direction}"),
+        ToolAction::BrowserTabs { action, target } => match target {
+            Some(t) => format!("Browser tabs {action} ({t})"),
+            None => format!("Browser tabs {action}"),
+        },
+        ToolAction::BrowserBack => "Browser back".to_string(),
+        ToolAction::BrowserWait { ms } => format!("Wait {ms}ms"),
+    }
+}
+
+fn build_system_prompt_with_instructions(
+    mode: AgentMode,
+    custom_system_instructions: &str,
+) -> String {
+    let base = build_system_prompt(mode);
+    let trimmed = custom_system_instructions.trim();
+    if trimmed.is_empty() {
+        base
+    } else {
+        format!("{base}\n\nUSER CUSTOM INSTRUCTIONS:\n{trimmed}")
+    }
+}
+
 fn build_system_prompt(mode: AgentMode) -> String {
     let base = match mode {
         AgentMode::Guide => concat!(
@@ -1374,8 +1920,19 @@ fn build_system_prompt(mode: AgentMode) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_system_prompt, format_open_windows, looks_like_false_success_claim, AgentMode,
+        build_failover_event, build_system_prompt, build_system_prompt_with_instructions,
+        format_open_windows, looks_like_false_success_claim, ActionStepRecord, AgentEngine,
+        AgentEvent, AgentMode, AgentRunOptions,
     };
+    use crate::browser_mcp::BrowserMcpClient;
+    use crate::safeguards::ApprovalBroker;
+    use llm_providers::{
+        ChatMessage, ChatResponse, FailoverNotice, ProviderKind, ProviderRegistry,
+    };
+    use os_engine::{Actuator, KillSwitch, MonitorGeometry, PauseReason};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use vision_router::VisionRouter;
 
     #[test]
     fn open_windows_context_and_planner_rules_are_present() {
@@ -1394,6 +1951,12 @@ mod tests {
             prompt.contains("NEVER type a website URL or app name into an unrelated search bar")
         );
         assert!(prompt.contains("launch_app(app_name)"));
+
+        let custom = build_system_prompt_with_instructions(
+            AgentMode::Act,
+            "Always prefer dark mode settings.",
+        );
+        assert!(custom.contains("USER CUSTOM INSTRUCTIONS:\nAlways prefer dark mode settings."));
     }
 
     #[test]
@@ -1404,5 +1967,189 @@ mod tests {
         assert!(!looks_like_false_success_claim(
             "I tried to open that URL, but navigation was blocked by Airnxy's security policy."
         ));
+    }
+
+    #[test]
+    fn serializes_new_agent_events_and_mouse_speed_aliases() {
+        assert_eq!(
+            serde_json::from_str::<os_engine::MouseSpeed>("\"slow\"").unwrap(),
+            os_engine::MouseSpeed::Deliberate
+        );
+        assert_eq!(
+            serde_json::from_str::<os_engine::MouseSpeed>("\"normal\"").unwrap(),
+            os_engine::MouseSpeed::Default
+        );
+        assert_eq!(
+            serde_json::from_str::<os_engine::MouseSpeed>("\"deliberate\"").unwrap(),
+            os_engine::MouseSpeed::Deliberate
+        );
+        assert_eq!(
+            serde_json::from_str::<os_engine::MouseSpeed>("\"default\"").unwrap(),
+            os_engine::MouseSpeed::Default
+        );
+        assert_eq!(
+            serde_json::from_str::<os_engine::MouseSpeed>("\"fast\"").unwrap(),
+            os_engine::MouseSpeed::Fast
+        );
+
+        let step = ActionStepRecord {
+            step_index: 1,
+            tool_name: "browser_open".to_string(),
+            summary: "Open https://example.com".to_string(),
+            provider: ProviderKind::OllamaLocal,
+            model: "qwen3.5:4b".to_string(),
+            latency_ms: 42,
+            ok: true,
+            thumbnail_data_url: None,
+            timestamp_ms: 1_700_000_000_000,
+        };
+        let evt = AgentEvent::StepCompleted { step };
+        let val = serde_json::to_value(&evt).unwrap();
+        assert_eq!(val["type"], "step_completed");
+        assert_eq!(val["step"]["provider"], "ollama_local");
+        assert_eq!(val["step"]["latency_ms"], 42);
+
+        let paused = AgentEvent::Paused {
+            reason: PauseReason::UserKeyboardOverride,
+            message: "Paused because you pressed a key".to_string(),
+        };
+        let paused_val = serde_json::to_value(&paused).unwrap();
+        assert_eq!(paused_val["type"], "paused");
+        assert_eq!(paused_val["reason"], "user_keyboard_override");
+    }
+
+    #[tokio::test]
+    async fn pause_mid_action_waits_cleanly_and_resumes_without_tool_failure() {
+        let providers = Arc::new(ProviderRegistry::from_env().unwrap());
+        let vision = Arc::new(VisionRouter::new(Arc::clone(&providers)));
+        let browser = Arc::new(BrowserMcpClient::from_env());
+        let killswitch = Arc::new(KillSwitch::new());
+        let actuator = Arc::new(Actuator::new(Arc::clone(&killswitch)));
+        let approvals = Arc::new(ApprovalBroker::new());
+
+        let engine = AgentEngine::new(
+            providers,
+            vision,
+            browser,
+            actuator,
+            Arc::clone(&killswitch),
+            approvals,
+        );
+
+        let events: Arc<Mutex<Vec<AgentEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let emit = move |evt: AgentEvent| {
+            events_cb.lock().unwrap().push(evt);
+        };
+
+        killswitch.set_agent_running(true);
+        killswitch.pause(PauseReason::UserMouseOverride);
+
+        let ks_for_resume = Arc::clone(&killswitch);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            ks_for_resume.resume();
+        });
+
+        let out = engine
+            .run_actuator_with_pause(
+                MonitorGeometry::default(),
+                Some(ProviderKind::OllamaLocal),
+                &Some("qwen3.5:4b".to_string()),
+                &emit,
+                |act, _, _| act.type_text("should pause before typing"),
+            )
+            .await;
+
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["resumed_after_pause"], true);
+
+        let recorded = events.lock().unwrap();
+        assert!(recorded.iter().any(|e| matches!(
+            e,
+            AgentEvent::Paused {
+                reason: PauseReason::UserMouseOverride,
+                ..
+            }
+        )));
+        assert!(recorded.iter().any(|e| matches!(e, AgentEvent::Resumed)));
+    }
+
+    #[test]
+    fn agent_run_options_defaults_enable_all_safety_controls() {
+        let opts = AgentRunOptions::default();
+        assert!(opts.require_high_stakes_confirmation);
+        assert!(opts.double_esc_kill_switch);
+        assert!(opts.pause_on_user_input);
+        assert!(opts.custom_system_instructions.is_empty());
+    }
+
+    #[test]
+    fn failover_event_uses_failover_notice_even_when_prev_provider_matches_fallback() {
+        let response = ChatResponse {
+            message: ChatMessage {
+                content: Some("ok".to_string()),
+                tool_calls: Vec::new(),
+            },
+            provider_used: ProviderKind::Openrouter,
+            model_used: "openrouter/free".to_string(),
+            fallback_notice: Some(
+                "Ollama (Local GPU) unavailable; routed via OpenRouter (openrouter/free)."
+                    .to_string(),
+            ),
+            failover_notice: Some(FailoverNotice {
+                from_provider: ProviderKind::OllamaLocal,
+                to_provider: ProviderKind::Openrouter,
+                model_used: "openrouter/free".to_string(),
+                reason: "Ollama (Local GPU) (qwen3.5:4b): on cooldown".to_string(),
+                latency_ms: 145,
+            }),
+            latency_ms: 145,
+        };
+
+        // Step 2: prev_provider is already OpenRouter because Step 1 failed over,
+        // and Primary is in cooldown — must still report OllamaLocal -> Openrouter.
+        let evt = build_failover_event(&response, Some(ProviderKind::Openrouter))
+            .expect("expected failover event");
+        match evt {
+            AgentEvent::ProviderFailover {
+                from_provider,
+                to_provider,
+                model_used,
+                reason,
+                latency_ms,
+            } => {
+                assert_eq!(from_provider, ProviderKind::OllamaLocal);
+                assert_eq!(to_provider, ProviderKind::Openrouter);
+                assert_ne!(from_provider, to_provider);
+                assert_eq!(model_used, "openrouter/free");
+                assert!(reason.contains("cooldown"));
+                assert_eq!(latency_ms, 145);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // Legacy fallback when failover_notice is None: only emit if prev != current.
+        let legacy_same = ChatResponse {
+            failover_notice: None,
+            ..response.clone()
+        };
+        assert!(build_failover_event(&legacy_same, Some(ProviderKind::Openrouter)).is_none());
+
+        let legacy_switched = build_failover_event(&legacy_same, Some(ProviderKind::OllamaLocal))
+            .expect("expected fallback failover event when provider switched");
+        match legacy_switched {
+            AgentEvent::ProviderFailover {
+                from_provider,
+                to_provider,
+                latency_ms,
+                ..
+            } => {
+                assert_eq!(from_provider, ProviderKind::OllamaLocal);
+                assert_eq!(to_provider, ProviderKind::Openrouter);
+                assert_eq!(latency_ms, 145);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

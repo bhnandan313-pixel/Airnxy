@@ -3,7 +3,7 @@ import type { ArrowNoteShape } from '../../types/skydive';
 import { clampCoordinate } from '../bounds';
 
 function Typewriter({ text, enabled }: { text: string; enabled: boolean }) {
-  const [visible, setVisible] = useState(enabled ? '' : text);
+  const [visible, setVisible] = useState(text);
 
   useEffect(() => {
     if (!enabled) {
@@ -84,9 +84,9 @@ export function ArrowCallout({
             <feDropShadow
               dx="0"
               dy="2"
-              stdDeviation="3"
+              stdDeviation="3.5"
               floodColor={shape.color}
-              floodOpacity="0.55"
+              floodOpacity="0.65"
             />
           </filter>
         </defs>
@@ -124,7 +124,7 @@ export function ArrowCallout({
             : 'translate(0%, -50%)',
           backgroundColor: shape.bg_color,
           borderColor: shape.color,
-          boxShadow: `0 18px 48px rgba(0,0,0,0.55), 0 0 30px ${shape.color}4d`,
+          boxShadow: `0 18px 48px rgba(0,0,0,0.6), 0 0 32px ${shape.color}55`,
         }}
         className="pointer-events-none fixed max-w-[290px] rounded-2xl border-2 px-4 py-3 text-[13px] font-medium leading-snug text-slate-50 shadow-2xl backdrop-blur-xl animate-skydive-pop"
       >
@@ -139,7 +139,7 @@ export function ArrowCallout({
               boxShadow: `0 0 8px ${shape.color}`,
             }}
           />
-          Skydive
+          Skydive · Teach
         </div>
         <Typewriter text={shape.text} enabled />
       </div>

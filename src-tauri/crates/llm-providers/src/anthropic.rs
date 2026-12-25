@@ -1,12 +1,26 @@
+use crate::openai_compat::{classify_http_status, parse_retry_after};
+use crate::provider_trait::{sanitize_error_text, ProviderContext, ProviderTrait, StreamSender};
 use crate::types::{
-    ChatFunctionCall, ChatMessage, ChatRequest, ChatToolCall, ProviderCallError, ProviderKind,
-    ProviderModel,
+    now_unix_ms, ChatFunctionCall, ChatMessage, ChatRequest, ChatToolCall, HealthStatus,
+    ProviderCallError, ProviderHealth, ProviderKind, ProviderModel, ProviderStreamChunk,
+    RedactedSecret,
 };
+use async_trait::async_trait;
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::time::{Duration, Instant};
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Debug, Default)]
+pub struct AnthropicProvider;
+
+impl AnthropicProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
 
 #[derive(Deserialize)]
 struct AnthropicResponse {
@@ -44,25 +58,175 @@ struct AnthropicModelEntry {
     display_name: Option<String>,
 }
 
+#[async_trait]
+impl ProviderTrait for AnthropicProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Anthropic
+    }
+
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    async fn health_check(&self, ctx: &ProviderContext) -> ProviderHealth {
+        let checked_at_ms = now_unix_ms();
+        let Some(ref key) = ctx.api_key else {
+            return ProviderHealth {
+                id: ProviderKind::Anthropic,
+                status: HealthStatus::Red,
+                latency_ms: None,
+                message: Some("Missing Anthropic API key".to_string()),
+                checked_at_ms,
+            };
+        };
+
+        let url = format!("{}/v1/models", ctx.clean_base_url());
+        let started = Instant::now();
+        match ctx
+            .client
+            .get(&url)
+            .header("x-api-key", key.expose())
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .timeout(ctx.timeout.min(Duration::from_secs(6)))
+            .send()
+            .await
+        {
+            Ok(resp) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                let status = resp.status();
+                if status.is_success() {
+                    ProviderHealth {
+                        id: ProviderKind::Anthropic,
+                        status: HealthStatus::Green,
+                        latency_ms: Some(latency_ms),
+                        message: Some(format!("Anthropic connected ({latency_ms} ms)")),
+                        checked_at_ms,
+                    }
+                } else {
+                    let body = resp.text().await.unwrap_or_default();
+                    let safe_body = sanitize_error_text(&body, Some(key));
+                    let health_status = if matches!(status.as_u16(), 401 | 403) {
+                        HealthStatus::Red
+                    } else {
+                        HealthStatus::Yellow
+                    };
+                    ProviderHealth {
+                        id: ProviderKind::Anthropic,
+                        status: health_status,
+                        latency_ms: Some(latency_ms),
+                        message: Some(format!("Anthropic HTTP {status}: {safe_body}")),
+                        checked_at_ms,
+                    }
+                }
+            }
+            Err(e) => ProviderHealth {
+                id: ProviderKind::Anthropic,
+                status: HealthStatus::Red,
+                latency_ms: None,
+                message: Some(sanitize_error_text(&e.to_string(), Some(key))),
+                checked_at_ms,
+            },
+        }
+    }
+
+    async fn list_models(&self, ctx: &ProviderContext) -> Result<Vec<ProviderModel>, String> {
+        let key = ctx
+            .api_key
+            .as_ref()
+            .ok_or_else(|| "No API key configured for Anthropic Claude.".to_string())?;
+        list_models_with_timeout(&ctx.client, ctx.clean_base_url(), key, ctx.timeout).await
+    }
+
+    async fn chat_completion(
+        &self,
+        ctx: &ProviderContext,
+        model: &str,
+        request: &ChatRequest,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
+        let key = ctx
+            .api_key
+            .as_ref()
+            .ok_or_else(|| ProviderCallError::AuthError("Missing Anthropic API key".to_string()))?;
+        chat_completions_with_timeout(
+            &ctx.client,
+            ctx.clean_base_url(),
+            key,
+            model,
+            request,
+            ctx.timeout,
+        )
+        .await
+    }
+
+    async fn chat_completion_stream(
+        &self,
+        ctx: &ProviderContext,
+        model: &str,
+        request: &ChatRequest,
+        on_chunk: StreamSender,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
+        let (msg, used_model) = self.chat_completion(ctx, model, request).await?;
+        if let Some(ref text) = msg.content {
+            if !text.is_empty() {
+                on_chunk(ProviderStreamChunk {
+                    provider: ProviderKind::Anthropic,
+                    model: used_model.clone(),
+                    delta_text: Some(text.clone()),
+                    done: false,
+                });
+            }
+        }
+        on_chunk(ProviderStreamChunk {
+            provider: ProviderKind::Anthropic,
+            model: used_model.clone(),
+            delta_text: None,
+            done: true,
+        });
+        Ok((msg, used_model))
+    }
+}
+
 pub async fn list_models(
     client: &Client,
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<ProviderModel>, String> {
+    list_models_with_timeout(
+        client,
+        base_url,
+        &RedactedSecret::new(api_key),
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+async fn list_models_with_timeout(
+    client: &Client,
+    base_url: &str,
+    api_key: &RedactedSecret,
+    timeout: Duration,
+) -> Result<Vec<ProviderModel>, String> {
     let url = format!("{}/v1/models", base_url.trim_end_matches('/'));
     let resp = client
         .get(&url)
-        .header("x-api-key", api_key)
+        .header("x-api-key", api_key.expose())
         .header("anthropic-version", ANTHROPIC_VERSION)
+        .timeout(timeout)
         .send()
         .await
-        .map_err(|e| format!("Failed listing Anthropic models: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "Failed listing Anthropic models: {}",
+                sanitize_error_text(&e.to_string(), Some(api_key))
+            )
+        })?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         return Err(format!(
-            "Anthropic /v1/models failed (HTTP {status}): {body}"
+            "Anthropic /v1/models failed (HTTP {status}): {}",
+            sanitize_error_text(&body, Some(api_key))
         ));
     }
 
@@ -92,6 +256,25 @@ pub async fn chat_completions(
     model: &str,
     chat_req: &ChatRequest,
 ) -> Result<(ChatMessage, String), ProviderCallError> {
+    chat_completions_with_timeout(
+        client,
+        base_url,
+        &RedactedSecret::new(api_key),
+        model,
+        chat_req,
+        Duration::from_secs(12),
+    )
+    .await
+}
+
+async fn chat_completions_with_timeout(
+    client: &Client,
+    base_url: &str,
+    api_key: &RedactedSecret,
+    model: &str,
+    chat_req: &ChatRequest,
+    timeout: Duration,
+) -> Result<(ChatMessage, String), ProviderCallError> {
     let (system_prompt, anthropic_messages) = convert_messages_to_anthropic(&chat_req.messages);
     let anthropic_tools = convert_tools_to_anthropic(&chat_req.tools);
 
@@ -111,35 +294,32 @@ pub async fn chat_completions(
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
     let resp = client
         .post(&url)
-        .header("x-api-key", api_key)
+        .header("x-api-key", api_key.expose())
         .header("anthropic-version", ANTHROPIC_VERSION)
+        .timeout(timeout)
         .json(&payload)
         .send()
         .await
         .map_err(|e| ProviderCallError::RetryNext {
             cooldown_secs: 25,
-            reason: format!("Anthropic network error: {e}"),
+            reason: format!(
+                "Anthropic network error: {}",
+                sanitize_error_text(&e.to_string(), Some(api_key))
+            ),
         })?;
 
     let status = resp.status();
+    let retry_after = parse_retry_after(&resp);
     if !status.is_success() {
         let body = resp.text().await.unwrap_or_default();
-        return match status.as_u16() {
-            401 | 403 => Err(ProviderCallError::AuthError(format!(
-                "Anthropic auth error (HTTP {status}): {body}"
-            ))),
-            402 => Err(ProviderCallError::CreditsExhausted(format!(
-                "Anthropic billing error (402): {body}"
-            ))),
-            429 => Err(ProviderCallError::RetryNext {
-                cooldown_secs: 60,
-                reason: format!("Anthropic rate limited (429): {body}"),
-            }),
-            _ => Err(ProviderCallError::RetryNext {
-                cooldown_secs: 45,
-                reason: format!("Anthropic HTTP {status}: {body}"),
-            }),
-        };
+        return Err(classify_http_status(
+            ProviderKind::Anthropic,
+            model,
+            status.as_u16(),
+            retry_after,
+            &body,
+            Some(api_key),
+        ));
     }
 
     let parsed =

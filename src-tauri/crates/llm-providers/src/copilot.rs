@@ -1,13 +1,23 @@
-use crate::storage::{delete_secret, load_secret, save_secret};
-use crate::types::{
-    ChatMessage, DeviceCodeResponse, ProviderCallError, ProviderKind, ProviderModel,
+use crate::openai_compat::{
+    classify_http_status, list_models_endpoint, openai_chat_completions,
+    openai_chat_completions_stream, parse_retry_after,
 };
+use crate::provider_trait::{sanitize_error_text, ProviderContext, ProviderTrait, StreamSender};
+use crate::storage::{default_secret_store, SecretStore};
+use crate::types::{
+    now_unix_ms, ChatFunctionCall, ChatMessage, ChatRequest, ChatToolCall, DeviceCodeResponse,
+    HealthStatus, ProviderCallError, ProviderHealth, ProviderKind, ProviderModel,
+    ProviderStreamChunk, RedactedSecret,
+};
+use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use futures_util::StreamExt;
 use reqwest::{Client, Url};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::time::sleep;
 
 const COPILOT_KEYRING_ACCOUNT: &str = "github_copilot_oauth_token";
@@ -100,6 +110,46 @@ struct ChatChoice {
     message: ChatMessage,
 }
 
+#[derive(Deserialize)]
+struct CopilotStreamChunk {
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<CopilotStreamChoice>,
+}
+
+#[derive(Deserialize)]
+struct CopilotStreamChoice {
+    #[serde(default)]
+    delta: CopilotDelta,
+}
+
+#[derive(Deserialize, Default)]
+struct CopilotDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<CopilotStreamToolCallDelta>,
+}
+
+#[derive(Deserialize)]
+struct CopilotStreamToolCallDelta {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    function: Option<CopilotStreamFunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct CopilotStreamFunctionDelta {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
 struct CopilotState {
     github_token: Option<String>,
     session: Option<CopilotSession>,
@@ -108,21 +158,37 @@ struct CopilotState {
 pub struct CopilotClient {
     client: Client,
     client_id: String,
+    secret_store: Arc<dyn SecretStore>,
     state: Mutex<CopilotState>,
 }
 
 impl CopilotClient {
     pub fn new(client: Client) -> Self {
+        Self::with_secret_store(client, default_secret_store())
+    }
+
+    pub fn with_secret_store(client: Client, secret_store: Arc<dyn SecretStore>) -> Self {
         let client_id = std::env::var("GITHUB_COPILOT_CLIENT_ID")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_CLIENT_ID.to_string());
 
-        let saved_token = load_secret(COPILOT_KEYRING_ACCOUNT).ok().flatten();
+        let saved_token = secret_store
+            .load_secret(COPILOT_KEYRING_ACCOUNT)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                secret_store
+                    .load_secret(ProviderKind::GithubCopilot.key_name())
+                    .ok()
+                    .flatten()
+            })
+            .map(|s| s.expose().to_string());
 
         Self {
             client,
             client_id,
+            secret_store,
             state: Mutex::new(CopilotState {
                 github_token: saved_token,
                 session: None,
@@ -130,11 +196,38 @@ impl CopilotClient {
         }
     }
 
+    pub fn set_direct_token(&self, token: &str) -> Result<(), String> {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return Err("Token cannot be empty".to_string());
+        }
+        self.secret_store.save_secret(
+            ProviderKind::GithubCopilot.key_name(),
+            &RedactedSecret::new(trimmed),
+        )?;
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| "Copilot auth lock poisoned".to_string())?;
+        st.github_token = Some(trimmed.to_string());
+        st.session = None;
+        Ok(())
+    }
+
     pub fn is_connected(&self) -> bool {
-        self.state
+        if self
+            .state
             .lock()
             .map(|s| s.github_token.is_some())
             .unwrap_or(false)
+        {
+            return true;
+        }
+        self.secret_store
+            .load_secret(ProviderKind::GithubCopilot.key_name())
+            .ok()
+            .flatten()
+            .is_some()
     }
 
     pub fn cached_plan(&self) -> Option<String> {
@@ -220,7 +313,10 @@ impl CopilotClient {
                 }
                 match self.get_valid_session(true).await {
                     Ok(session) => {
-                        if let Err(err) = save_secret(COPILOT_KEYRING_ACCOUNT, &gh_token) {
+                        if let Err(err) = self
+                            .secret_store
+                            .save_secret(COPILOT_KEYRING_ACCOUNT, &RedactedSecret::new(&gh_token))
+                        {
                             self.clear_memory_state();
                             return Err(err);
                         }
@@ -253,8 +349,13 @@ impl CopilotClient {
     }
 
     pub fn logout(&self) -> Result<(), String> {
-        delete_secret(COPILOT_KEYRING_ACCOUNT)?;
+        let r1 = self.secret_store.delete_secret(COPILOT_KEYRING_ACCOUNT);
+        let r2 = self
+            .secret_store
+            .delete_secret(ProviderKind::GithubCopilot.key_name());
         self.clear_memory_state();
+        r1?;
+        r2?;
         Ok(())
     }
 
@@ -263,6 +364,25 @@ impl CopilotClient {
             st.github_token = None;
             st.session = None;
         }
+    }
+
+    fn current_github_token(&self) -> Option<String> {
+        if let Ok(st) = self.state.lock() {
+            if let Some(ref t) = st.github_token {
+                return Some(t.clone());
+            }
+        }
+        self.secret_store
+            .load_secret(COPILOT_KEYRING_ACCOUNT)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                self.secret_store
+                    .load_secret(ProviderKind::GithubCopilot.key_name())
+                    .ok()
+                    .flatten()
+            })
+            .map(|s| s.expose().to_string())
     }
 
     pub async fn get_valid_session(&self, force_refresh: bool) -> Result<CopilotSession, String> {
@@ -279,10 +399,10 @@ impl CopilotClient {
                     }
                 }
             }
-            st.github_token
-                .clone()
-                .ok_or_else(|| "Not signed in to GitHub Copilot.".to_string())?
-        };
+            st.github_token.clone()
+        }
+        .or_else(|| self.current_github_token())
+        .ok_or_else(|| "Not signed in to GitHub Copilot.".to_string())?;
 
         let (detected_plan, detected_api) = self.fetch_user_entitlement(&gh_token).await?;
 
@@ -341,8 +461,10 @@ impl CopilotClient {
             }
         } else {
             let body = resp.text().await.unwrap_or_default();
+            let gh_secret = RedactedSecret::new(&gh_token);
             return Err(format!(
-                "Copilot access denied (HTTP {status}). Verify Copilot is enabled on your GitHub account: {body}"
+                "Copilot access denied (HTTP {status}). Verify Copilot is enabled on your GitHub account: {}",
+                sanitize_error_text(&body, Some(&gh_secret))
             ));
         };
 
@@ -356,6 +478,7 @@ impl CopilotClient {
         &self,
         gh_token: &str,
     ) -> Result<(Option<String>, Option<String>), String> {
+        let gh_secret = RedactedSecret::new(gh_token);
         let resp = self
             .client
             .get(COPILOT_USER_URL)
@@ -366,13 +489,19 @@ impl CopilotClient {
             .header("User-Agent", USER_AGENT)
             .send()
             .await
-            .map_err(|e| format!("Failed to fetch Copilot entitlement: {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to fetch Copilot entitlement: {}",
+                    sanitize_error_text(&e.to_string(), Some(&gh_secret))
+                )
+            })?;
 
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
             return Err(format!(
-                "Copilot entitlement lookup failed (HTTP {status}): {body}"
+                "Copilot entitlement lookup failed (HTTP {status}): {}",
+                sanitize_error_text(&body, Some(&gh_secret))
             ));
         }
 
@@ -400,7 +529,11 @@ impl CopilotClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(format!("Copilot /models failed (HTTP {status}): {body}"));
+            let tok_secret = RedactedSecret::new(&session.token);
+            return Err(format!(
+                "Copilot /models failed (HTTP {status}): {}",
+                sanitize_error_text(&body, Some(&tok_secret))
+            ));
         }
 
         let parsed = resp
@@ -440,6 +573,24 @@ impl CopilotClient {
         tools: &[Value],
         temperature: f32,
     ) -> Result<(ChatMessage, String), ProviderCallError> {
+        self.chat_completions_with_timeout(
+            model,
+            messages,
+            tools,
+            temperature,
+            Duration::from_secs(12),
+        )
+        .await
+    }
+
+    pub async fn chat_completions_with_timeout(
+        &self,
+        model: &str,
+        messages: &[Value],
+        tools: &[Value],
+        temperature: f32,
+        timeout: Duration,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
         let mut payload = json!({
             "model": model,
             "temperature": temperature,
@@ -462,12 +613,15 @@ impl CopilotClient {
                 .get_valid_session(attempt == 1)
                 .await
                 .map_err(ProviderCallError::AuthError)?;
+            let tok_secret = RedactedSecret::new(&session.token);
             let url = format!(
                 "{}/chat/completions",
                 session.api_base_url.trim_end_matches('/')
             );
 
-            let mut req = self.with_headers(self.client.post(&url).bearer_auth(&session.token));
+            let mut req = self
+                .with_headers(self.client.post(&url).bearer_auth(&session.token))
+                .timeout(timeout);
             if is_vision {
                 req = req.header("Copilot-Vision-Request", "true");
             }
@@ -478,28 +632,27 @@ impl CopilotClient {
                     .await
                     .map_err(|e| ProviderCallError::RetryNext {
                         cooldown_secs: 25,
-                        reason: format!("Copilot network error: {e}"),
+                        reason: format!(
+                            "Copilot network error: {}",
+                            sanitize_error_text(&e.to_string(), Some(&tok_secret))
+                        ),
                     })?;
 
             let status = resp.status();
+            let retry_after = parse_retry_after(&resp);
             if status.as_u16() == 401 && attempt == 0 {
                 continue;
             }
             if !status.is_success() {
                 let body = resp.text().await.unwrap_or_default();
-                return match status.as_u16() {
-                    401 | 403 => Err(ProviderCallError::AuthError(format!(
-                        "Copilot auth error (HTTP {status}): {body}"
-                    ))),
-                    429 => Err(ProviderCallError::RetryNext {
-                        cooldown_secs: 60,
-                        reason: format!("Copilot rate limited (429): {body}"),
-                    }),
-                    _ => Err(ProviderCallError::RetryNext {
-                        cooldown_secs: 30,
-                        reason: format!("Copilot HTTP {status}: {body}"),
-                    }),
-                };
+                return Err(classify_http_status(
+                    ProviderKind::GithubCopilot,
+                    model,
+                    status.as_u16(),
+                    retry_after,
+                    &body,
+                    Some(&tok_secret),
+                ));
             }
 
             let parsed = resp.json::<ChatCompletionResponse>().await.map_err(|e| {
@@ -530,6 +683,198 @@ impl CopilotClient {
         ))
     }
 
+    pub async fn chat_completions_stream(
+        &self,
+        model: &str,
+        messages: &[Value],
+        tools: &[Value],
+        temperature: f32,
+        timeout: Duration,
+        on_chunk: StreamSender,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
+        let mut payload = json!({
+            "model": model,
+            "temperature": temperature,
+            "messages": messages,
+            "stream": true,
+        });
+        if !tools.is_empty() {
+            payload["tools"] = Value::Array(tools.to_vec());
+            payload["tool_choice"] = Value::String("auto".to_string());
+        }
+
+        let is_vision = sanitize_vision_payload(&mut payload).map_err(|reason| {
+            ProviderCallError::RetryNext {
+                cooldown_secs: 10,
+                reason,
+            }
+        })?;
+
+        for attempt in 0..2 {
+            let session = self
+                .get_valid_session(attempt == 1)
+                .await
+                .map_err(ProviderCallError::AuthError)?;
+            let tok_secret = RedactedSecret::new(&session.token);
+            let url = format!(
+                "{}/chat/completions",
+                session.api_base_url.trim_end_matches('/')
+            );
+
+            let mut req = self
+                .with_headers(self.client.post(&url).bearer_auth(&session.token))
+                .timeout(timeout);
+            if is_vision {
+                req = req.header("Copilot-Vision-Request", "true");
+            }
+
+            let resp =
+                req.json(&payload)
+                    .send()
+                    .await
+                    .map_err(|e| ProviderCallError::RetryNext {
+                        cooldown_secs: 25,
+                        reason: format!(
+                            "Copilot network error: {}",
+                            sanitize_error_text(&e.to_string(), Some(&tok_secret))
+                        ),
+                    })?;
+
+            let status = resp.status();
+            let retry_after = parse_retry_after(&resp);
+            if status.as_u16() == 401 && attempt == 0 {
+                continue;
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                return Err(classify_http_status(
+                    ProviderKind::GithubCopilot,
+                    model,
+                    status.as_u16(),
+                    retry_after,
+                    &body,
+                    Some(&tok_secret),
+                ));
+            }
+
+            let mut stream = resp.bytes_stream();
+            let mut line_buf = String::new();
+            let mut content_buf = String::new();
+            let mut model_used = model.to_string();
+            let mut tool_acc: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+
+            let read_fut = async {
+                while let Some(chunk_res) = stream.next().await {
+                    let chunk = chunk_res.map_err(|e| ProviderCallError::RetryNext {
+                        cooldown_secs: 20,
+                        reason: format!("Copilot stream error: {e}"),
+                    })?;
+                    line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+                    while let Some(pos) = line_buf.find('\n') {
+                        let raw_line = line_buf[..pos].trim_end_matches('\r').trim().to_string();
+                        line_buf.drain(..=pos);
+                        if raw_line.is_empty() || raw_line.starts_with(':') {
+                            continue;
+                        }
+                        let Some(data) = raw_line.strip_prefix("data:") else {
+                            continue;
+                        };
+                        let data = data.trim();
+                        if data == "[DONE]" {
+                            on_chunk(ProviderStreamChunk {
+                                provider: ProviderKind::GithubCopilot,
+                                model: model_used.clone(),
+                                delta_text: None,
+                                done: true,
+                            });
+                            return Ok(());
+                        }
+                        if let Ok(parsed) = serde_json::from_str::<CopilotStreamChunk>(data) {
+                            if let Some(m) = parsed.model.filter(|s| !s.is_empty()) {
+                                model_used = m;
+                            }
+                            if let Some(choice) = parsed.choices.into_iter().next() {
+                                if let Some(delta_text) = choice.delta.content {
+                                    if !delta_text.is_empty() {
+                                        content_buf.push_str(&delta_text);
+                                        on_chunk(ProviderStreamChunk {
+                                            provider: ProviderKind::GithubCopilot,
+                                            model: model_used.clone(),
+                                            delta_text: Some(delta_text),
+                                            done: false,
+                                        });
+                                    }
+                                }
+                                for tc in choice.delta.tool_calls {
+                                    let entry = tool_acc.entry(tc.index).or_insert_with(|| {
+                                        (String::new(), String::new(), String::new())
+                                    });
+                                    if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
+                                        entry.0 = id;
+                                    }
+                                    if let Some(func) = tc.function {
+                                        if let Some(name) = func.name.filter(|s| !s.is_empty()) {
+                                            entry.1.push_str(&name);
+                                        }
+                                        if let Some(args) = func.arguments {
+                                            entry.2.push_str(&args);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                on_chunk(ProviderStreamChunk {
+                    provider: ProviderKind::GithubCopilot,
+                    model: model_used.clone(),
+                    delta_text: None,
+                    done: true,
+                });
+                Ok(())
+            };
+
+            tokio::time::timeout(timeout, read_fut)
+                .await
+                .map_err(|_| ProviderCallError::RetryNext {
+                    cooldown_secs: 25,
+                    reason: "Copilot stream timeout".to_string(),
+                })??;
+
+            let tool_calls = tool_acc
+                .into_iter()
+                .map(|(idx, (id, name, arguments))| ChatToolCall {
+                    id: if id.is_empty() {
+                        format!("copilot_stream_{idx}")
+                    } else {
+                        id
+                    },
+                    kind: "function".to_string(),
+                    function: ChatFunctionCall { name, arguments },
+                })
+                .collect();
+
+            let content = if content_buf.trim().is_empty() {
+                None
+            } else {
+                Some(content_buf)
+            };
+
+            return Ok((
+                ChatMessage {
+                    content,
+                    tool_calls,
+                },
+                model_used,
+            ));
+        }
+
+        Err(ProviderCallError::AuthError(
+            "Copilot authentication failed after token refresh.".to_string(),
+        ))
+    }
+
     fn with_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         req.header("Copilot-Integration-Id", "vscode-chat")
             .header("Editor-Version", EDITOR_VERSION)
@@ -537,6 +882,200 @@ impl CopilotClient {
             .header("User-Agent", USER_AGENT)
             .header("openai-intent", "conversation-panel")
             .header("x-github-api-version", COPILOT_API_VERSION)
+    }
+}
+
+pub fn is_custom_proxy_url(base_url: &str) -> bool {
+    let clean = base_url.trim().trim_end_matches('/');
+    !clean.is_empty() && !clean.eq_ignore_ascii_case(DEFAULT_COPILOT_API)
+}
+
+#[async_trait]
+impl ProviderTrait for CopilotClient {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::GithubCopilot
+    }
+
+    fn supports_vision(&self) -> bool {
+        true
+    }
+
+    async fn health_check(&self, ctx: &ProviderContext) -> ProviderHealth {
+        let checked_at_ms = now_unix_ms();
+        if is_custom_proxy_url(&ctx.base_url) {
+            let url = format!("{}/models", ctx.clean_base_url());
+            let started = Instant::now();
+            let mut req = ctx
+                .client
+                .get(&url)
+                .timeout(ctx.timeout.min(Duration::from_secs(6)));
+            let token = ctx
+                .api_key
+                .clone()
+                .or_else(|| self.current_github_token().map(RedactedSecret::new));
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok.expose());
+            }
+            return match req.send().await {
+                Ok(resp) => {
+                    let latency_ms = started.elapsed().as_millis() as u64;
+                    let status = resp.status();
+                    if status.is_success() {
+                        ProviderHealth {
+                            id: ProviderKind::GithubCopilot,
+                            status: HealthStatus::Green,
+                            latency_ms: Some(latency_ms),
+                            message: Some(format!("Copilot proxy connected ({latency_ms} ms)")),
+                            checked_at_ms,
+                        }
+                    } else {
+                        let health_status = if matches!(status.as_u16(), 401 | 403) {
+                            HealthStatus::Red
+                        } else {
+                            HealthStatus::Yellow
+                        };
+                        ProviderHealth {
+                            id: ProviderKind::GithubCopilot,
+                            status: health_status,
+                            latency_ms: Some(latency_ms),
+                            message: Some(format!("Copilot proxy HTTP {status}")),
+                            checked_at_ms,
+                        }
+                    }
+                }
+                Err(e) => ProviderHealth {
+                    id: ProviderKind::GithubCopilot,
+                    status: HealthStatus::Red,
+                    latency_ms: None,
+                    message: Some(format!("Copilot proxy unreachable: {e}")),
+                    checked_at_ms,
+                },
+            };
+        }
+
+        let started = Instant::now();
+        match self.get_valid_session(false).await {
+            Ok(session) => {
+                let latency_ms = started.elapsed().as_millis() as u64;
+                ProviderHealth {
+                    id: ProviderKind::GithubCopilot,
+                    status: HealthStatus::Green,
+                    latency_ms: Some(latency_ms),
+                    message: Some(format!(
+                        "GitHub Copilot ({}, {latency_ms} ms)",
+                        session.plan
+                    )),
+                    checked_at_ms,
+                }
+            }
+            Err(err) => ProviderHealth {
+                id: ProviderKind::GithubCopilot,
+                status: HealthStatus::Red,
+                latency_ms: None,
+                message: Some(err),
+                checked_at_ms,
+            },
+        }
+    }
+
+    async fn list_models(&self, ctx: &ProviderContext) -> Result<Vec<ProviderModel>, String> {
+        if is_custom_proxy_url(&ctx.base_url) {
+            let url = format!("{}/models", ctx.clean_base_url());
+            let token = ctx
+                .api_key
+                .clone()
+                .or_else(|| self.current_github_token().map(RedactedSecret::new));
+            return list_models_endpoint(
+                ctx,
+                ProviderKind::GithubCopilot,
+                &url,
+                token.as_ref(),
+                &[],
+            )
+            .await;
+        }
+        CopilotClient::list_models(self).await
+    }
+
+    async fn chat_completion(
+        &self,
+        ctx: &ProviderContext,
+        model: &str,
+        request: &ChatRequest,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
+        if is_custom_proxy_url(&ctx.base_url) {
+            let url = format!("{}/chat/completions", ctx.clean_base_url());
+            let token = ctx
+                .api_key
+                .clone()
+                .or_else(|| self.current_github_token().map(RedactedSecret::new));
+            let extra: &[(&str, &str)] = if request.is_vision {
+                &[("Copilot-Vision-Request", "true")]
+            } else {
+                &[]
+            };
+            return openai_chat_completions(
+                ctx,
+                ProviderKind::GithubCopilot,
+                &url,
+                token.as_ref(),
+                model,
+                request,
+                extra,
+            )
+            .await;
+        }
+
+        self.chat_completions_with_timeout(
+            model,
+            &request.messages,
+            &request.tools,
+            request.temperature,
+            ctx.timeout,
+        )
+        .await
+    }
+
+    async fn chat_completion_stream(
+        &self,
+        ctx: &ProviderContext,
+        model: &str,
+        request: &ChatRequest,
+        on_chunk: StreamSender,
+    ) -> Result<(ChatMessage, String), ProviderCallError> {
+        if is_custom_proxy_url(&ctx.base_url) {
+            let url = format!("{}/chat/completions", ctx.clean_base_url());
+            let token = ctx
+                .api_key
+                .clone()
+                .or_else(|| self.current_github_token().map(RedactedSecret::new));
+            let extra: &[(&str, &str)] = if request.is_vision {
+                &[("Copilot-Vision-Request", "true")]
+            } else {
+                &[]
+            };
+            return openai_chat_completions_stream(
+                ctx,
+                ProviderKind::GithubCopilot,
+                &url,
+                token.as_ref(),
+                model,
+                request,
+                extra,
+                on_chunk,
+            )
+            .await;
+        }
+
+        self.chat_completions_stream(
+            model,
+            &request.messages,
+            &request.tools,
+            request.temperature,
+            ctx.timeout,
+            on_chunk,
+        )
+        .await
     }
 }
 

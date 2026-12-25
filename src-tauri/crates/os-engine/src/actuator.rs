@@ -1,6 +1,7 @@
-use crate::killswitch::KillSwitch;
+use crate::killswitch::{KillSwitch, PauseReason};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -8,32 +9,60 @@ use std::time::Duration;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MouseSpeed {
-    Slow,
+    #[serde(alias = "slow")]
+    Deliberate,
     #[default]
-    Normal,
+    #[serde(alias = "normal")]
+    Default,
     Fast,
 }
 
 impl MouseSpeed {
     fn step_count(self) -> usize {
         match self {
-            Self::Slow => 28,
-            Self::Normal => 18,
+            Self::Deliberate => 32,
+            Self::Default => 18,
             Self::Fast => 10,
         }
     }
 
     fn step_delay(self) -> Duration {
         match self {
-            Self::Slow => Duration::from_millis(14),
-            Self::Normal => Duration::from_millis(9),
-            Self::Fast => Duration::from_millis(6),
+            Self::Deliberate => Duration::from_millis(18),
+            Self::Default => Duration::from_millis(9),
+            Self::Fast => Duration::from_millis(5),
+        }
+    }
+
+    pub fn inter_action_delay(self) -> Duration {
+        match self {
+            Self::Deliberate => Duration::from_millis(450),
+            Self::Default => Duration::from_millis(150),
+            Self::Fast => Duration::from_millis(30),
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActuatorError {
+    Paused(PauseReason),
+    Aborted(String),
+    Failed(String),
+}
+
+impl fmt::Display for ActuatorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Paused(reason) => write!(f, "{}", reason.description()),
+            Self::Aborted(msg) | Self::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ActuatorError {}
+
 /// RAII guard ensuring every pressed hotkey/modifier is released in reverse order
-/// even if a subsequent key press fails or the kill switch aborts mid-chord.
+/// even if a subsequent key press fails or the kill switch aborts/pauses mid-chord.
 struct ModifierGuard<'a> {
     enigo: &'a mut Enigo,
     pressed: Vec<Key>,
@@ -47,10 +76,10 @@ impl<'a> ModifierGuard<'a> {
         }
     }
 
-    fn press(&mut self, key: Key) -> Result<(), String> {
+    fn press(&mut self, key: Key) -> Result<(), ActuatorError> {
         self.enigo
             .key(key, Direction::Press)
-            .map_err(|e| format!("Failed pressing key {key:?}: {e}"))?;
+            .map_err(|e| ActuatorError::Failed(format!("Failed pressing key {key:?}: {e}")))?;
         self.pressed.push(key);
         Ok(())
     }
@@ -64,6 +93,22 @@ impl Drop for ModifierGuard<'_> {
     }
 }
 
+/// RAII guard ensuring `end_agent_typing()` is always paired with `begin_agent_typing()`.
+struct TypingGuard<'a>(&'a KillSwitch);
+
+impl<'a> TypingGuard<'a> {
+    fn new(ks: &'a KillSwitch) -> Self {
+        ks.begin_agent_typing();
+        Self(ks)
+    }
+}
+
+impl Drop for TypingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.end_agent_typing();
+    }
+}
+
 pub struct Actuator {
     killswitch: Arc<KillSwitch>,
     speed: Mutex<MouseSpeed>,
@@ -74,7 +119,7 @@ impl Actuator {
     pub fn new(killswitch: Arc<KillSwitch>) -> Self {
         Self {
             killswitch,
-            speed: Mutex::new(MouseSpeed::Normal),
+            speed: Mutex::new(MouseSpeed::Default),
             last_pos: Mutex::new((640, 360)),
         }
     }
@@ -89,21 +134,28 @@ impl Actuator {
         self.speed.lock().map(|g| *g).unwrap_or_default()
     }
 
-    fn ensure_not_aborted(&self) -> Result<(), String> {
+    fn ensure_ready(&self) -> Result<(), ActuatorError> {
         if self.killswitch.is_aborted() {
             let reason = self
                 .killswitch
                 .abort_reason()
                 .map(|r| r.description().to_string())
                 .unwrap_or_else(|| "Action aborted by kill switch".to_string());
-            return Err(reason);
+            return Err(ActuatorError::Aborted(reason));
+        }
+        if self.killswitch.is_paused() {
+            let reason = self
+                .killswitch
+                .pause_reason()
+                .unwrap_or(PauseReason::ManualPause);
+            return Err(ActuatorError::Paused(reason));
         }
         Ok(())
     }
 
-    fn new_enigo() -> Result<Enigo, String> {
+    fn new_enigo() -> Result<Enigo, ActuatorError> {
         Enigo::new(&Settings::default())
-            .map_err(|e| format!("Failed initializing input driver: {e}"))
+            .map_err(|e| ActuatorError::Failed(format!("Failed initializing input driver: {e}")))
     }
 
     pub fn move_mouse_smooth<F>(
@@ -111,11 +163,11 @@ impl Actuator {
         target_x: i32,
         target_y: i32,
         mut on_step: F,
-    ) -> Result<(), String>
+    ) -> Result<(), ActuatorError>
     where
         F: FnMut(i32, i32),
     {
-        self.ensure_not_aborted()?;
+        self.ensure_ready()?;
         let mut enigo = Self::new_enigo()?;
 
         let start = enigo
@@ -144,9 +196,9 @@ impl Actuator {
             start.1 as f64 + dy * 0.68 - arc_offset * 0.25,
         );
 
-        let result = (|| -> Result<(), String> {
+        let result = (|| -> Result<(), ActuatorError> {
             for i in 1..=steps {
-                self.ensure_not_aborted()?;
+                self.ensure_ready()?;
                 let raw_t = i as f64 / steps as f64;
                 let t = if raw_t < 0.5 {
                     4.0 * raw_t * raw_t * raw_t
@@ -168,7 +220,7 @@ impl Actuator {
 
                 enigo
                     .move_mouse(px, py, Coordinate::Abs)
-                    .map_err(|e| format!("Mouse move failed: {e}"))?;
+                    .map_err(|e| ActuatorError::Failed(format!("Mouse move failed: {e}")))?;
                 on_step(px, py);
                 thread::sleep(delay);
             }
@@ -182,66 +234,70 @@ impl Actuator {
         result
     }
 
-    pub fn click<F>(&self, x: i32, y: i32, button: Button, on_step: F) -> Result<(), String>
+    pub fn click<F>(&self, x: i32, y: i32, button: Button, on_step: F) -> Result<(), ActuatorError>
     where
         F: FnMut(i32, i32),
     {
         self.move_mouse_smooth(x, y, on_step)?;
-        self.ensure_not_aborted()?;
+        self.ensure_ready()?;
         let mut enigo = Self::new_enigo()?;
         enigo
             .button(button, Direction::Click)
-            .map_err(|e| format!("Mouse click failed: {e}"))
+            .map_err(|e| ActuatorError::Failed(format!("Mouse click failed: {e}")))
     }
 
-    pub fn double_click<F>(&self, x: i32, y: i32, on_step: F) -> Result<(), String>
+    pub fn double_click<F>(&self, x: i32, y: i32, on_step: F) -> Result<(), ActuatorError>
     where
         F: FnMut(i32, i32),
     {
         self.move_mouse_smooth(x, y, on_step)?;
-        self.ensure_not_aborted()?;
+        self.ensure_ready()?;
         let mut enigo = Self::new_enigo()?;
         enigo
             .button(Button::Left, Direction::Click)
-            .map_err(|e| format!("Double-click (1) failed: {e}"))?;
+            .map_err(|e| ActuatorError::Failed(format!("Double-click (1) failed: {e}")))?;
         thread::sleep(Duration::from_millis(65));
-        self.ensure_not_aborted()?;
+        self.ensure_ready()?;
         enigo
             .button(Button::Left, Direction::Click)
-            .map_err(|e| format!("Double-click (2) failed: {e}"))
+            .map_err(|e| ActuatorError::Failed(format!("Double-click (2) failed: {e}")))
     }
 
-    pub fn scroll(&self, clicks: i32) -> Result<(), String> {
-        self.ensure_not_aborted()?;
+    pub fn scroll(&self, clicks: i32) -> Result<(), ActuatorError> {
+        self.ensure_ready()?;
         let mut enigo = Self::new_enigo()?;
         enigo
             .scroll(clicks, Axis::Vertical)
-            .map_err(|e| format!("Mouse scroll failed: {e}"))
+            .map_err(|e| ActuatorError::Failed(format!("Mouse scroll failed: {e}")))
     }
 
-    pub fn type_text(&self, text: &str) -> Result<(), String> {
-        self.ensure_not_aborted()?;
+    pub fn type_text(&self, text: &str) -> Result<(), ActuatorError> {
+        self.ensure_ready()?;
+        let _typing = TypingGuard::new(&self.killswitch);
         let mut enigo = Self::new_enigo()?;
         enigo
             .text(text)
-            .map_err(|e| format!("Typing text failed: {e}"))
+            .map_err(|e| ActuatorError::Failed(format!("Typing text failed: {e}")))
     }
 
-    pub fn press_hotkey(&self, keys: &[String]) -> Result<(), String> {
-        self.ensure_not_aborted()?;
+    pub fn press_hotkey(&self, keys: &[String]) -> Result<(), ActuatorError> {
+        self.ensure_ready()?;
         if keys.is_empty() {
-            return Err("Hotkey list cannot be empty".to_string());
+            return Err(ActuatorError::Failed(
+                "Hotkey list cannot be empty".to_string(),
+            ));
         }
 
         let parsed: Vec<Key> = keys
             .iter()
-            .map(|raw| parse_key(raw))
+            .map(|raw| parse_key(raw).map_err(ActuatorError::Failed))
             .collect::<Result<Vec<_>, _>>()?;
 
+        let _typing = TypingGuard::new(&self.killswitch);
         let mut enigo = Self::new_enigo()?;
         let mut guard = ModifierGuard::new(&mut enigo);
         for &k in &parsed {
-            self.ensure_not_aborted()?;
+            self.ensure_ready()?;
             guard.press(k)?;
         }
         thread::sleep(Duration::from_millis(35));
@@ -300,10 +356,11 @@ pub fn parse_key(raw: &str) -> Result<Key, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_key, Actuator};
-    use crate::killswitch::{AbortReason, KillSwitch};
+    use super::{parse_key, Actuator, ActuatorError, MouseSpeed};
+    use crate::killswitch::{AbortReason, KillSwitch, PauseReason};
     use enigo::{Button, Key};
     use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn parses_key_aliases_function_keys_and_rejects_malformed_tokens() {
@@ -318,13 +375,59 @@ mod tests {
     }
 
     #[test]
-    fn aborts_instantly_when_killswitch_is_primed() {
-        let ks = Arc::new(KillSwitch::new());
-        ks.trigger(AbortReason::EscapeKey);
-        let actuator = Actuator::new(ks);
+    fn mouse_speed_inter_action_delays_and_step_profiles_match_spec() {
+        assert_eq!(
+            MouseSpeed::Deliberate.inter_action_delay(),
+            Duration::from_millis(450)
+        );
+        assert_eq!(
+            MouseSpeed::Default.inter_action_delay(),
+            Duration::from_millis(150)
+        );
+        assert_eq!(
+            MouseSpeed::Fast.inter_action_delay(),
+            Duration::from_millis(30)
+        );
+        assert_eq!(MouseSpeed::Deliberate.step_count(), 32);
+        assert_eq!(MouseSpeed::Default.step_count(), 18);
+        assert_eq!(MouseSpeed::Fast.step_count(), 10);
+        assert_eq!(
+            MouseSpeed::Deliberate.step_delay(),
+            Duration::from_millis(18)
+        );
+        assert_eq!(MouseSpeed::Default.step_delay(), Duration::from_millis(9));
+        assert_eq!(MouseSpeed::Fast.step_delay(), Duration::from_millis(5));
+    }
 
-        assert!(actuator.click(200, 200, Button::Left, |_, _| {}).is_err());
-        assert!(actuator.type_text("hello").is_err());
-        assert!(actuator.press_hotkey(&["ctrl".into(), "c".into()]).is_err());
+    #[test]
+    fn aborts_and_pauses_distinctly_when_killswitch_changes_state() {
+        let ks = Arc::new(KillSwitch::new());
+        let actuator = Actuator::new(Arc::clone(&ks));
+
+        ks.pause(PauseReason::UserMouseOverride);
+        assert_eq!(
+            actuator.click(200, 200, Button::Left, |_, _| {}),
+            Err(ActuatorError::Paused(PauseReason::UserMouseOverride))
+        );
+        assert_eq!(
+            actuator.type_text("hello"),
+            Err(ActuatorError::Paused(PauseReason::UserMouseOverride))
+        );
+
+        ks.resume();
+        ks.trigger(AbortReason::EscapeKey);
+
+        assert!(matches!(
+            actuator.click(200, 200, Button::Left, |_, _| {}),
+            Err(ActuatorError::Aborted(_))
+        ));
+        assert!(matches!(
+            actuator.type_text("hello"),
+            Err(ActuatorError::Aborted(_))
+        ));
+        assert!(matches!(
+            actuator.press_hotkey(&["ctrl".into(), "c".into()]),
+            Err(ActuatorError::Aborted(_))
+        ));
     }
 }
